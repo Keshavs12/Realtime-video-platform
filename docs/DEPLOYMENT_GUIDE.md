@@ -56,9 +56,17 @@ JWT_REFRESH_SECRET=generate_strong_random_refresh_secret_here
 CORS_ORIGIN=https://yourdomain.com,http://localhost
 NEXT_PUBLIC_SOCKET_URL=https://yourdomain.com
 
-# Metered TURN Relay Credentials (for strict NAT/firewall traversal)
-NEXT_PUBLIC_METERED_DOMAIN=your-metered-app.metered.live
-NEXT_PUBLIC_METERED_API_KEY=your_metered_api_key_here
+# Join links in invite emails
+FRONTEND_URL=https://yourdomain.com
+
+# Metered TURN relay (strict NAT/firewall traversal). SERVER-SIDE ONLY: clients fetch
+# credentials from /api/v1/rooms/ice-servers. Use a freshly rotated key: an older version
+# shipped the previous key in the client apps, so it must be considered public.
+METERED_DOMAIN=your-metered-app.metered.live
+METERED_API_KEY=your_metered_api_key_here
+
+# Optional: AI meeting summaries
+# GEMINI_API_KEY=
 ```
 
 ### 3. Build & Launch Entire Stack
@@ -75,6 +83,18 @@ Once the database container is healthy:
 ```bash
 docker compose exec server npx prisma migrate deploy
 ```
+
+> The server container now runs `prisma migrate deploy` automatically on every start, so this
+> manual step is only needed if you run the server outside the provided Dockerfile.
+>
+> The migration history now creates **every** table (including `EmailOtp`, `ScheduledMeeting`
+> and the new `Session` table). The new migrations are idempotent, so they are also safe on a
+> database that was originally set up with `prisma db push`.
+> If this step is skipped, `/health` returns `503` with the missing tables listed, and the
+> container is reported unhealthy instead of serving broken logins.
+>
+> `JWT_SECRET` and `JWT_REFRESH_SECRET` are now **required**: `docker compose` refuses to start
+> without them instead of falling back to a well-known default.
 
 Your platform is now live on `http://localhost` (or your server's public IP)!
 

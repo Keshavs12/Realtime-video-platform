@@ -44,6 +44,16 @@ DATABASE_URL="your_copied_supabase_connection_string_here" npx prisma db push --
 ```
 *(You will see: `🚀 Your database is now in sync with your Prisma schema`)*.
 
+> **Every release that changes `schema.prisma` must update the database too** (for example the
+> `Session` table added for per-device logins). The Render build command in Step 3 runs
+> `prisma db push` automatically. If you deploy another way, run `npm run db:push`
+> (or `npm run db:deploy` for migration-based setups) in `apps/server` before switching traffic.
+> Use Supabase's **direct** connection string (port `5432`) for schema changes; the pooled
+> `6543/pgbouncer` URL can't run them.
+>
+> Safety net: if the schema is out of date, the server's `/health` endpoint returns `503` and
+> names the missing tables, so a Render health check keeps the previous version live.
+
 ---
 
 ### Step 3: Deploy the Backend (Express + Socket.IO) on Render.com
@@ -60,18 +70,26 @@ DATABASE_URL="your_copied_supabase_connection_string_here" npx prisma db push --
    - **Region**: Same region as your database (e.g. *Singapore / Frankfurt*)
    - **Root Directory**: `apps/server`
    - **Runtime**: `Node`
-   - **Build Command**: `npm install && npx prisma generate && npm run build`
+   - **Build Command**: `npm install && npx prisma generate && npx prisma db push --skip-generate && npm run build`
+     *(applies schema changes on every deploy; `db push` refuses destructive changes, so the build fails safely instead of dropping data)*
+   - **Health Check Path** (Advanced): `/health`
    - **Start Command**: `node dist/server.js`
    - **Instance Type**: **Free** ($0/month)
 6. Scroll down to **Environment Variables** and add:
    - `NODE_ENV` = `production`
    - `PORT` = `10000` *(Render default port)*
    - `DATABASE_URL` = *(Your Supabase connection string from Step 1)*
-   - `JWT_SECRET` = `supercall-prod-jwt-secret-key-replace-me`
-   - `JWT_REFRESH_SECRET` = `supercall-prod-refresh-secret-replace-me`
+   - `JWT_SECRET` = *(a long random value: `openssl rand -hex 32`)*
+   - `JWT_REFRESH_SECRET` = *(a different long random value: `openssl rand -hex 32`)*
    - `JWT_EXPIRES_IN` = `15m`
    - `JWT_REFRESH_EXPIRES_IN` = `7d`
-   - `CORS_ORIGIN` = `*` *(Or your Vercel URL once generated in Step 4)*
+   - `CORS_ORIGIN` = *(your Vercel URL from Step 4, e.g. `https://realtime-video-platform.vercel.app`; never `*`)*
+   - `FRONTEND_URL` = *(same Vercel URL; used for join links in invite emails)*
+   - `TRUST_PROXY_HOPS` = `2` *(Vercel proxy + Render load balancer, see Step 4)*
+   - `METERED_DOMAIN` = *(your-app.metered.live)* and `METERED_API_KEY` = *(your **newly rotated** key, see Step 6)*
+   - Optional: `GEMINI_API_KEY` (AI meeting summaries), `REDIS_URL` (only if you run more than one server instance)
+
+   The server logs a `[Config]` warning at startup for any of these that are missing or unsafe.
 7. Click **Create Web Service**.
 8. Once deployment is complete, Render will give you your free HTTPS URL:
    👉 Example: `https://realtime-video-server.onrender.com`
@@ -87,9 +105,14 @@ DATABASE_URL="your_copied_supabase_connection_string_here" npx prisma db push --
    - **Framework Preset**: `Next.js`
    - **Root Directory**: Click *Edit* and select **`apps/web`**
 5. Expand **Environment Variables** and add:
-   - `NEXT_PUBLIC_SOCKET_URL` = `https://realtime-video-server.onrender.com` *(Your Render backend URL from Step 3)*
-   - `NEXT_PUBLIC_METERED_DOMAIN` = *(Optional: your-app.metered.live from Metered.ca)*
-   - `NEXT_PUBLIC_METERED_API_KEY` = *(Optional: your key from Metered.ca)*
+   - `NEXT_PUBLIC_API_URL` = `/api/v1` *(the browser calls this app, which proxies to Render)*
+   - `API_PROXY_TARGET` = `https://realtime-video-server.onrender.com` *(your Render backend URL from Step 3)*
+   - `NEXT_PUBLIC_SOCKET_URL` = `https://realtime-video-server.onrender.com` *(WebSockets connect to Render directly)*
+
+   **Why the proxy:** the login refresh token is an httpOnly cookie. If the browser talked to
+   Render directly, Safari and other browsers that block third-party cookies would drop it and
+   log users out every ~15 minutes. Through `/api` on your own Vercel domain the cookie is first-party.
+   Do **not** add any `NEXT_PUBLIC_METERED_*` variables: the TURN key now lives only on the server.
 6. Click **Deploy**.
 7. Vercel will build your Next.js application and provide your free live URL:
    👉 Example: `https://realtime-video-platform.vercel.app`
@@ -103,6 +126,29 @@ Update `CORS_ORIGIN`:
 CORS_ORIGIN=https://realtime-video-platform.vercel.app
 ```
 Render will automatically redeploy in 30 seconds.
+
+---
+
+### Step 6: Rotate the Metered TURN key (one-time, required)
+An earlier version shipped the Metered API key inside the web and mobile apps, and it is still in
+the git history, so treat it as public:
+1. In the [Metered dashboard](https://dashboard.metered.ca), create a new API key and delete the old one.
+2. Put the new key in Render as `METERED_API_KEY` (with `METERED_DOMAIN`). Never in Vercel or the mobile app.
+3. Check: `https://<your-render-url>/api/v1/rooms/ice-servers` should list `turn:` servers.
+
+Without a TURN relay, calls still work on most networks but fail behind strict corporate/mobile NATs.
+
+---
+
+### Step 7: Rebuild the Android app
+The mobile app now stores login tokens in the encrypted keystore (`expo-secure-store`, a native
+module), so installed APKs must be rebuilt. Expo Go picks it up without a rebuild.
+```bash
+cd apps/mobile
+eas build -p android --profile preview      # APK for direct install
+# or: eas build -p android --profile production
+```
+Existing users stay logged in: their stored tokens are moved into the keystore on first launch.
 
 ---
 
