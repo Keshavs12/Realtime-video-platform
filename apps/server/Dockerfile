@@ -51,4 +51,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget --no-verbose --tries=1 --spider http://localhost:5000/health || exit 1
 
 WORKDIR /app/apps/server
-CMD ["node", "dist/server.js"]
+# Apply pending database migrations before starting, so a deploy can never run new code against
+# an old schema (e.g. the Session table). Migrations are idempotent; if one fails the container
+# exits with the error in its logs instead of serving broken logins.
+CMD ["sh", "-c", "npx prisma migrate deploy && exec node dist/server.js"]

@@ -33,9 +33,56 @@ import * as bcrypt from "bcrypt";
 import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from "../../utils/jwt";
 import { AppError } from "../../utils/AppError";
 import { emailService } from "../../services/email.service";
+import { logger } from "../../utils/logger";
+
+// Real bcrypt hash of a random secret (generated once at startup), compared against for unknown
+// emails so login response time doesn't reveal whether an account exists.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), 10);
 
 export const hashToken = (token: string): string => {
     return crypto.createHash("sha256").update(token).digest("hex");
+};
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+// A just-rotated token may still arrive from a parallel request (two tabs refreshing at once).
+const ROTATION_GRACE_MS = 60 * 1000;
+
+const tokenExpiry = (refreshToken: string): Date => {
+    const exp = verifyRefreshToken(refreshToken).exp;
+    return exp ? new Date(exp * 1000) : new Date(Date.now() + SEVEN_DAYS_MS);
+};
+
+/** Starts a new device session and returns its first access + refresh token pair. */
+const issueSessionTokens = async (
+    user: { id: string; name: string; email: string },
+    userAgent?: string
+) => {
+    const sid = crypto.randomUUID();
+    const payload = { userId: user.id, name: user.name, email: user.email, sid };
+    const accessToken = generateAccessToken(payload);
+    const refreshToken = generateRefreshToken(payload);
+
+    await prisma.session.create({
+        data: {
+            id: sid,
+            userId: user.id,
+            refreshTokenHash: hashToken(refreshToken),
+            expiresAt: tokenExpiry(refreshToken),
+            userAgent: userAgent?.slice(0, 255) || null,
+        },
+    });
+
+    // Housekeeping: drop this user's expired sessions and long-revoked ones.
+    await prisma.session
+        .deleteMany({
+            where: {
+                userId: user.id,
+                OR: [{ expiresAt: { lt: new Date() } }, { revokedAt: { lt: new Date(Date.now() - SEVEN_DAYS_MS) } }],
+            },
+        })
+        .catch(() => {});
+
+    return { accessToken, refreshToken };
 };
 
 export const timingSafeMatch = (a: string, b: string): boolean => {
@@ -51,7 +98,7 @@ interface SignupPayload {
     password: string;
 }
 
-export const signup = async (data: SignupPayload) => {
+export const signup = async (data: SignupPayload, userAgent?: string) => {
     const name = data.name.trim();
     const email = data.email.trim().toLowerCase();
     const { password } = data;
@@ -81,24 +128,7 @@ export const signup = async (data: SignupPayload) => {
         },
     });
 
-    const accessToken = generateAccessToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    const refreshToken = generateRefreshToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    await prisma.user.update({
-        where: { id: user.id },
-        data: {
-            refreshToken: hashToken(refreshToken),
-        },
-    });
+    const { accessToken, refreshToken } = await issueSessionTokens(user, userAgent);
 
     return {
         user,
@@ -107,7 +137,7 @@ export const signup = async (data: SignupPayload) => {
     };
 };
 
-export const login = async (email: string, password: string) => {
+export const login = async (email: string, password: string, userAgent?: string) => {
     const cleanEmail = email.trim().toLowerCase();
     const user = await prisma.user.findUnique({
         where: {
@@ -116,6 +146,8 @@ export const login = async (email: string, password: string) => {
     });
 
     if (!user) {
+        // Run bcrypt anyway so response time doesn't reveal whether the email is registered.
+        await comparePassword(password, DUMMY_PASSWORD_HASH);
         throw new AppError("Invalid email or password.", 401);
     }
 
@@ -125,26 +157,7 @@ export const login = async (email: string, password: string) => {
         throw new AppError("Invalid email or password.", 401);
     }
 
-    const accessToken = generateAccessToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    const refreshToken = generateRefreshToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    await prisma.user.update({
-        where: {
-            id: user.id,
-        },
-        data: {
-            refreshToken: hashToken(refreshToken),
-        },
-    });
+    const { accessToken, refreshToken } = await issueSessionTokens(user, userAgent);
 
     return {
         user: {
@@ -157,6 +170,31 @@ export const login = async (email: string, password: string) => {
     };
 
 }
+
+/**
+ * Revokes the session that owns this refresh token. Invalid/expired tokens are ignored
+ * so logout always succeeds from the client's point of view.
+ */
+export const logoutByRefreshToken = async (token: string) => {
+    let payload;
+    try {
+        payload = verifyRefreshToken(token);
+    } catch {
+        return;
+    }
+    if (payload.sid) {
+        await prisma.session.updateMany({
+            where: { id: payload.sid, userId: payload.userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+        });
+        return;
+    }
+    // Legacy single-slot token
+    await prisma.user.updateMany({
+        where: { id: payload.userId, refreshToken: hashToken(token) },
+        data: { refreshToken: null },
+    });
+};
 
 export const logout = async (userId: string) => {
     await prisma.user.update({
@@ -176,8 +214,7 @@ export const comparePassword = async (
     return bcrypt.compare(plainPassword, hashedPassword);
 };
 
-export const refreshToken = async (token: string) => {
-
+export const refreshToken = async (token: string, userAgent?: string) => {
     let payload;
     try {
         payload = verifyRefreshToken(token);
@@ -185,50 +222,67 @@ export const refreshToken = async (token: string) => {
         throw new AppError("Invalid or expired refresh token.", 401);
     }
 
-    const user = await prisma.user.findUnique({
-        where: {
-            id: payload.userId,
-        },
-    });
-
-    if (!user?.refreshToken) {
+    const user = await prisma.user.findUnique({ where: { id: payload.userId } });
+    if (!user) {
         throw new AppError("Invalid refresh token.", 401);
     }
-
     const tokenHash = hashToken(token);
-    const isValid =
-        (user.refreshToken.length === 64 && timingSafeMatch(user.refreshToken, tokenHash)) ||
-        user.refreshToken === token; // graceful fallback for existing legacy unhashed sessions
 
-    if (!isValid) {
-        throw new AppError("Invalid refresh token.", 401);
+    // Tokens issued before per-device sessions existed: accept once (if still the user's
+    // current legacy token) and move the device onto a real session.
+    if (!payload.sid) {
+        const isLegacyValid =
+            user.refreshToken?.length === 64 && timingSafeMatch(user.refreshToken, tokenHash);
+        if (!isLegacyValid) {
+            throw new AppError("Invalid refresh token.", 401);
+        }
+        await prisma.user.update({ where: { id: user.id }, data: { refreshToken: null } });
+        return issueSessionTokens(user, userAgent);
     }
 
-    const accessToken = generateAccessToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
+    const session = await prisma.session.findUnique({ where: { id: payload.sid } });
+    if (!session || session.userId !== user.id || session.revokedAt || session.expiresAt < new Date()) {
+        throw new AppError("Session expired. Please log in again.", 401);
+    }
 
-    const newRefreshToken = generateRefreshToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
+    const tokenPayload = { userId: user.id, name: user.name, email: user.email, sid: session.id };
 
-    await prisma.user.update({
-        where: {
-            id: user.id,
-        },
-        data: {
-            refreshToken: hashToken(newRefreshToken),
-        },
-    });
+    if (timingSafeMatch(session.refreshTokenHash, tokenHash)) {
+        // Normal rotation: compare-and-swap on the current hash so two parallel refreshes
+        // can't both rotate from the same token.
+        const newRefreshToken = generateRefreshToken(tokenPayload);
+        const swapped = await prisma.session.updateMany({
+            where: { id: session.id, refreshTokenHash: session.refreshTokenHash },
+            data: {
+                refreshTokenHash: hashToken(newRefreshToken),
+                previousTokenHash: session.refreshTokenHash,
+                rotatedAt: new Date(),
+                lastUsedAt: new Date(),
+                expiresAt: tokenExpiry(newRefreshToken),
+            },
+        });
+        if (swapped.count === 1) {
+            return { accessToken: generateAccessToken(tokenPayload), refreshToken: newRefreshToken };
+        }
+        // Lost the race to a parallel refresh: fall through to the grace check below.
+        const latest = await prisma.session.findUnique({ where: { id: session.id } });
+        if (latest) Object.assign(session, latest);
+    }
 
-    return {
-        accessToken,
-        refreshToken: newRefreshToken,
-    };
+    const withinGrace =
+        session.previousTokenHash !== null &&
+        timingSafeMatch(session.previousTokenHash, tokenHash) &&
+        Date.now() - session.rotatedAt.getTime() < ROTATION_GRACE_MS;
+    if (withinGrace) {
+        // A parallel request already rotated this token. Give a fresh access token but no new
+        // refresh token: the client keeps the newer one it (or its cookie jar) already received.
+        return { accessToken: generateAccessToken(tokenPayload), refreshToken: null };
+    }
+
+    // An old, already-rotated token was replayed: likely stolen. Kill this session only.
+    await prisma.session.update({ where: { id: session.id }, data: { revokedAt: new Date() } });
+    logger.warn({ userId: user.id, sessionId: session.id }, "[Auth] Refresh token reuse detected; session revoked");
+    throw new AppError("Session expired. Please log in again.", 401);
 };
 
 export const updateProfile = async (userId: string, name: string) => {
@@ -248,7 +302,8 @@ export const updateProfile = async (userId: string, name: string) => {
 export const changePassword = async (
     userId: string,
     currentPassword: string,
-    newPassword: string
+    newPassword: string,
+    currentSessionId?: string
 ) => {
     const user = await prisma.user.findUnique({ where: { id: userId } });
 
@@ -258,14 +313,21 @@ export const changePassword = async (
 
     const isCurrentPasswordValid = await comparePassword(currentPassword, user.password);
     if (!isCurrentPasswordValid) {
-        throw new AppError("Current password is incorrect.", 401);
+        // 400, not 401: a 401 would make clients treat it as an expired access token and refresh.
+        throw new AppError("Current password is incorrect.", 400);
     }
 
     const hashedPassword = await hashPassword(newPassword);
 
+    // Revoke the stored refresh token so other sessions (e.g. a stolen token) stop working.
     await prisma.user.update({
         where: { id: userId },
-        data: { password: hashedPassword },
+        data: { password: hashedPassword, refreshToken: null },
+    });
+    // Sign out every other device (e.g. one holding a stolen token); keep the current one.
+    await prisma.session.updateMany({
+        where: { userId, revokedAt: null, ...(currentSessionId ? { id: { not: currentSessionId } } : {}) },
+        data: { revokedAt: new Date() },
     });
 };
 
@@ -368,11 +430,10 @@ export const initiateSignupOtp = async (data: SignupPayload) => {
                 503
             );
         }
-        const lastErr = emailService.getLastError();
+        // Provider error details go to the server log only; clients get a generic message.
+        logger.error({ providerError: emailService.getLastError() }, "[Auth] OTP email delivery failed");
         throw new AppError(
-            lastErr
-                ? `Failed to deliver verification code to your email: ${lastErr}`
-                : "Failed to deliver verification code to your email. Please check your email address or mail service configuration.",
+            "Failed to deliver verification code to your email. Please check your email address or mail service configuration.",
             502
         );
     }
@@ -415,7 +476,7 @@ export const resendSignupOtp = async (rawEmail: string) => {
         where: { email },
         data: {
             otpHash,
-            attempts: 0, // Reset attempts on fresh OTP
+            // attempts are NOT reset: resending must not grant fresh guesses
             lastSentAt: new Date(),
             expiresAt,
         },
@@ -430,11 +491,10 @@ export const resendSignupOtp = async (rawEmail: string) => {
                 503
             );
         }
-        const lastErr = emailService.getLastError();
+        // Provider error details go to the server log only; clients get a generic message.
+        logger.error({ providerError: emailService.getLastError() }, "[Auth] OTP email delivery failed");
         throw new AppError(
-            lastErr
-                ? `Failed to deliver verification code to your email: ${lastErr}`
-                : "Failed to deliver verification code to your email. Please check your email address or mail service configuration.",
+            "Failed to deliver verification code to your email. Please check your email address or mail service configuration.",
             502
         );
     }
@@ -446,7 +506,7 @@ export const resendSignupOtp = async (rawEmail: string) => {
     };
 };
 
-export const verifySignupOtp = async (rawEmail: string, otp: string) => {
+export const verifySignupOtp = async (rawEmail: string, otp: string, userAgent?: string) => {
     const email = rawEmail.trim().toLowerCase();
     await cleanupExpiredOtps();
 
@@ -464,9 +524,14 @@ export const verifySignupOtp = async (rawEmail: string, otp: string) => {
         throw new AppError("Verification code has expired. Please request a new code.", 400);
     }
 
-    // Check brute-force attempts limit (Max 5 attempts)
+    // Brute-force limit (max 5 attempts). The attempt is reserved atomically BEFORE comparing,
+    // so parallel guesses cannot all slip through on the same counter value.
     const MAX_ATTEMPTS = 5;
-    if (record.attempts >= MAX_ATTEMPTS) {
+    const reserved = await prisma.emailOtp.updateMany({
+        where: { email, attempts: { lt: MAX_ATTEMPTS } },
+        data: { attempts: { increment: 1 } },
+    });
+    if (reserved.count === 0) {
         await prisma.emailOtp.delete({ where: { email } }).catch(() => {});
         throw new AppError("Too many failed attempts. For security, this verification code has been revoked. Please request a new one.", 429);
     }
@@ -484,12 +549,6 @@ export const verifySignupOtp = async (rawEmail: string, otp: string) => {
             throw new AppError("Too many failed attempts. For security, this verification code has been revoked. Please request a new one.", 429);
         }
 
-        // Increment attempts counter in database
-        await prisma.emailOtp.update({
-            where: { email },
-            data: { attempts: currentAttempts },
-        });
-
         throw new AppError(
             `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? "" : "s"} remaining before code is locked.`,
             400
@@ -502,38 +561,32 @@ export const verifySignupOtp = async (rawEmail: string, otp: string) => {
         throw new AppError("Email already registered. Please log in.", 409);
     }
 
-    const user = await prisma.user.create({
-        data: {
-            name: record.name,
-            email: record.email,
-            password: record.password,
-        },
-        select: {
-            id: true,
-            name: true,
-            email: true,
-            createdAt: true,
-        },
-    });
+    let user;
+    try {
+        user = await prisma.user.create({
+            data: {
+                name: record.name,
+                email: record.email,
+                password: record.password,
+            },
+            select: {
+                id: true,
+                name: true,
+                email: true,
+                createdAt: true,
+            },
+        });
+    } catch (err: any) {
+        // Two concurrent verifies with the correct code: the second hits the unique email index.
+        if (err?.code === "P2002") {
+            throw new AppError("Email already registered. Please log in.", 409);
+        }
+        throw err;
+    }
 
     await prisma.emailOtp.delete({ where: { email } }).catch(() => {});
 
-    const accessToken = generateAccessToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    const refreshToken = generateRefreshToken({
-        userId: user.id,
-        name: user.name,
-        email: user.email,
-    });
-
-    await prisma.user.update({
-        where: { id: user.id },
-        data: { refreshToken: hashToken(refreshToken) },
-    });
+    const { accessToken, refreshToken } = await issueSessionTokens(user, userAgent);
 
     return {
         user,

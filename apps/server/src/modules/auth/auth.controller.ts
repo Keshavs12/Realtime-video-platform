@@ -9,7 +9,7 @@
  * --------------------------------------------------------------------------
  */
 
-import { CookieOptions } from "express";
+import { CookieOptions, Request } from "express";
 import * as authService from "./auth.service";
 import { asyncHandler } from "../../utils/asyncHandler";
 
@@ -24,8 +24,16 @@ const REFRESH_COOKIE_OPTIONS: CookieOptions = {
     path: "/api/v1/auth",
 };
 
+/**
+ * Browsers that send `X-Auth-Mode: cookie` (the web app) get the refresh token ONLY as the
+ * httpOnly cookie, so page scripts (and any XSS) can never read it. Mobile clients, which
+ * have no cookie-based flow, keep receiving it in the JSON body.
+ */
+const bodyRefreshToken = (req: Request, token: string | null): string | null | undefined =>
+    req.get("x-auth-mode") === "cookie" ? undefined : token;
+
 export const signup = asyncHandler(async (req, res) => {
-    const result = await authService.signup(req.body);
+    const result = await authService.signup(req.body, req.get("user-agent"));
     res.cookie("refreshToken", result.refreshToken, REFRESH_COOKIE_OPTIONS);
     res.status(201).json({
         success: true,
@@ -33,7 +41,7 @@ export const signup = asyncHandler(async (req, res) => {
         data: {
             user: result.user,
             accessToken: result.accessToken,
-            refreshToken: result.refreshToken,
+            refreshToken: bodyRefreshToken(req, result.refreshToken),
         },
     });
 });
@@ -59,7 +67,7 @@ export const resendSignupOtp = asyncHandler(async (req, res) => {
 
 export const verifySignupOtp = asyncHandler(async (req, res) => {
     const { email, otp } = req.body;
-    const result = await authService.verifySignupOtp(email, otp);
+    const result = await authService.verifySignupOtp(email, otp, req.get("user-agent"));
 
     res.cookie("refreshToken", result.refreshToken, REFRESH_COOKIE_OPTIONS);
 
@@ -69,14 +77,14 @@ export const verifySignupOtp = asyncHandler(async (req, res) => {
         data: {
             user: result.user,
             accessToken: result.accessToken,
-            refreshToken: result.refreshToken,
+            refreshToken: bodyRefreshToken(req, result.refreshToken),
         },
     });
 });
 
 export const login = asyncHandler(async (req, res) => {
     const { email, password } = req.body;
-    const result = await authService.login(email, password);
+    const result = await authService.login(email, password, req.get("user-agent"));
 
     res.cookie("refreshToken", result.refreshToken, REFRESH_COOKIE_OPTIONS);
 
@@ -86,7 +94,7 @@ export const login = asyncHandler(async (req, res) => {
         data: {
             user: result.user,
             accessToken: result.accessToken,
-            refreshToken: result.refreshToken,
+            refreshToken: bodyRefreshToken(req, result.refreshToken),
         },
     });
 });
@@ -101,23 +109,28 @@ export const refreshToken = asyncHandler(async (req, res) => {
         });
     }
 
-    const data = await authService.refreshToken(token);
+    const data = await authService.refreshToken(token, req.get("user-agent"));
 
-    res.cookie("refreshToken", data.refreshToken, REFRESH_COOKIE_OPTIONS);
+    // null = a parallel request already rotated this token; keep the newer cookie as is.
+    if (data.refreshToken) {
+        res.cookie("refreshToken", data.refreshToken, REFRESH_COOKIE_OPTIONS);
+    }
 
     res.status(200).json({
         success: true,
         message: "Access token refreshed successfully.",
         data: {
             accessToken: data.accessToken,
-            refreshToken: data.refreshToken,
+            refreshToken: bodyRefreshToken(req, data.refreshToken),
         },
     });
 });
 
 export const logout = asyncHandler(async (req, res) => {
-    if (req.user?.userId) {
-        await authService.logout(req.user.userId);
+    // Revoke via the refresh token so logout still works after the access token expired.
+    const token = req.cookies?.refreshToken || req.body?.refreshToken;
+    if (token) {
+        await authService.logoutByRefreshToken(token);
     }
 
     res.clearCookie("refreshToken", {
@@ -156,7 +169,7 @@ export const updateProfile = asyncHandler(async (req, res) => {
 
 export const changePassword = asyncHandler(async (req, res) => {
     const { currentPassword, newPassword } = req.body;
-    await authService.changePassword(req.user!.userId, currentPassword, newPassword);
+    await authService.changePassword(req.user!.userId, currentPassword, newPassword, req.user!.sid);
 
     res.status(200).json({
         success: true,
