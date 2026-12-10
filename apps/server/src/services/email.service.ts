@@ -1,6 +1,16 @@
 import nodemailer, { Transporter } from "nodemailer";
 import { logger } from "../utils/logger";
 
+/** Escapes text before inserting it into email HTML (names, titles, descriptions are user-controlled). */
+const escapeHtml = (value: unknown): string =>
+    String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+
+
 interface SendOtpOptions {
     to: string;
     name: string;
@@ -84,7 +94,9 @@ class EmailService {
                 socketTimeout: 15000,
                 family: 4,
                 tls: {
-                    rejectUnauthorized: false,
+                    // Verify the SMTP server certificate (protects the SMTP password from MITM).
+                    // Set EMAIL_TLS_REJECT_UNAUTHORIZED=false only for a trusted self-signed server.
+                    rejectUnauthorized: process.env.EMAIL_TLS_REJECT_UNAUTHORIZED !== "false",
                 },
             };
 
@@ -95,7 +107,8 @@ class EmailService {
         return this.transporter;
     }
 
-    private buildOtpEmailHtml(name: string, otp: string): string {
+    private buildOtpEmailHtml(rawName: string, otp: string): string {
+        const name = escapeHtml(rawName);
         return `
 <!DOCTYPE html>
 <html>
@@ -121,7 +134,7 @@ class EmailService {
     
     <div class="otp-card">
       <div class="otp-code">${otp}</div>
-      <div class="badge">Valid for 5 minutes</div>
+      <div class="badge">Valid for 15 minutes</div>
     </div>
 
     <p class="text">If you didn't create an account with SuperCall, you can safely ignore this email.</p>
@@ -182,7 +195,7 @@ class EmailService {
             const payload = JSON.stringify({
                 to,
                 subject: `${otp} is your SuperCall verification code`,
-                text: `Hi ${name}, your SuperCall verification code is ${otp}. It expires in 10 minutes.`,
+                text: `Hi ${name}, your SuperCall verification code is ${otp}. It expires in 15 minutes.`,
                 html,
             });
 
@@ -286,7 +299,7 @@ class EmailService {
                 from: sender,
                 to,
                 subject: `${otp} is your SuperCall verification code`,
-                text: `Hi ${name}, your SuperCall verification code is ${otp}. It expires in 10 minutes.`,
+                text: `Hi ${name}, your SuperCall verification code is ${otp}. It expires in 15 minutes.`,
                 html,
             });
             logger.info(`[EmailService] Verification OTP successfully sent to ${safeTo}`);
@@ -301,10 +314,10 @@ class EmailService {
             }
             logger.warn(
                 `\n=======================================================\n` +
-                `📧 [RENDER CLOUD SMTP NOTICE] OTP for ${safeTo} (${safeName}): ${safeOtp}\n` +
+                `📧 [RENDER CLOUD SMTP NOTICE] OTP for ${safeTo} (${safeName}): ${process.env.NODE_ENV === "production" ? "[hidden in production]" : safeOtp}\n` +
                 `Render Free Tier blocks outbound SMTP ports 25, 465, and 587.\n` +
                 `To send real emails on Render, add RESEND_API_KEY or BREVO_API_KEY to Render Environment Variables.\n` +
-                `Expires in 10 minutes.\n` +
+                `Expires in 15 minutes.\n` +
                 `=======================================================\n`
             );
             return false;
@@ -336,7 +349,7 @@ class EmailService {
         const safeOtp = sanitizeLog(otp);
         logger.warn(
             `\n=======================================================\n` +
-            `📧 [DEV SIMULATION] OTP for ${safeTo} (${safeName}): ${safeOtp}\n` +
+            `📧 [DEV SIMULATION] OTP for ${safeTo} (${safeName}): ${process.env.NODE_ENV === "production" ? "[hidden in production]" : safeOtp}\n` +
             `Expires in 15 minutes.\n` +
             `Configure GMAIL_RELAY_URL, RESEND_API_KEY, or EMAIL_USER/EMAIL_PASS to send real emails.\n` +
             `=======================================================\n`
@@ -375,6 +388,13 @@ class EmailService {
         const cleanFrom = rawFrom ? rawFrom.trim().replace(/^["']|["']$/g, "") : "";
         const sender = cleanFrom || `"SuperCall" <${user}>`;
 
+        const esc = {
+            meetingTitle: escapeHtml(meetingTitle),
+            hostName: escapeHtml(hostName),
+            meetingDescription: meetingDescription ? escapeHtml(meetingDescription) : "",
+            roomCode: escapeHtml(roomCode),
+            meetingUrl: escapeHtml(meetingUrl),
+        };
         const html = `
 <!DOCTYPE html>
 <html>
@@ -405,11 +425,11 @@ class EmailService {
     <div class="logo">⚡ SuperCall</div>
     <div>
       <span class="badge">📅 Calendar Invitation</span>
-      <div class="title">${meetingTitle}</div>
-      <div class="host-info">Hosted by <strong>${hostName}</strong></div>
+      <div class="title">${esc.meetingTitle}</div>
+      <div class="host-info">Hosted by <strong>${esc.hostName}</strong></div>
     </div>
 
-    ${meetingDescription ? `<div class="desc-box">${meetingDescription}</div>` : ""}
+    ${esc.meetingDescription ? `<div class="desc-box">${esc.meetingDescription}</div>` : ""}
 
     <div class="card">
       <div class="detail-row">
@@ -422,17 +442,17 @@ class EmailService {
       </div>
       <div class="detail-row">
         <span class="label">Room ID</span>
-        <span class="value"><span class="code-pill">${roomCode}</span></span>
+        <span class="value"><span class="code-pill">${esc.roomCode}</span></span>
       </div>
     </div>
 
     <div class="btn-container">
-      <a href="${meetingUrl}" class="join-btn" target="_blank">🚀 Join Video Meeting</a>
+      <a href="${esc.meetingUrl}" class="join-btn" target="_blank">🚀 Join Video Meeting</a>
     </div>
 
     <div class="footer">
-      Meeting link: <a href="${meetingUrl}" style="color: #60a5fa; text-decoration: none;">${meetingUrl}</a><br><br>
-      This invitation was sent by SuperCall Realtime Video Platform on behalf of ${hostName}.
+      Meeting link: <a href="${esc.meetingUrl}" style="color: #60a5fa; text-decoration: none;">${esc.meetingUrl}</a><br><br>
+      This invitation was sent by SuperCall Realtime Video Platform on behalf of ${esc.hostName}.
     </div>
   </div>
 </body>

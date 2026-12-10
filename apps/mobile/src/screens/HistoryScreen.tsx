@@ -129,7 +129,7 @@ export const HistoryScreen = ({ onBack, onJoinRoom }: HistoryScreenProps) => {
                     <View style={styles.statsRow}>
                       <View style={styles.statPill}>
                         <Ionicons name="hourglass-outline" size={14} color={Colors.accent} />
-                        <Text style={styles.statText}>{entry.durationMinutes || 1} min(s)</Text>
+                        <Text style={styles.statText}>{entry.durationMinutes < 1 ? "<1" : entry.durationMinutes} min(s)</Text>
                       </View>
 
                       <View style={styles.statPill}>

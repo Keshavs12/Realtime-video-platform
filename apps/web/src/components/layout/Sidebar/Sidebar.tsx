@@ -21,7 +21,6 @@ import {
   ExternalLink,
 } from "lucide-react";
 import styles from "./Sidebar.module.scss";
-import { logout } from "@/services/auth.service";
 import * as roomService from "@/services/room.service";
 
 interface SidebarProps {
@@ -35,14 +34,10 @@ export const Sidebar = ({ isOpen = false, onClose }: SidebarProps) => {
   const router = useRouter();
   const [isStartingQuickCall, setIsStartingQuickCall] = useState(false);
 
-  const handleLogout = async () => {
-    try {
-      await logout();
-      logoutContext();
-      router.replace("/login");
-    } catch (error) {
-      console.error("Logout failed:", error);
-    }
+  const handleLogout = () => {
+    // The context's logout calls the API once and always clears local state.
+    logoutContext();
+    router.replace("/login");
   };
 
   const handleQuickInstantCall = async () => {

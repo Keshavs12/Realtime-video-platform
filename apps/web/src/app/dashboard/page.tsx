@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import styles from "../../styles/dashboard.module.scss";
 import * as roomService from "@/services/room.service";
+import { extractRoomCode } from "@/utils/roomCode";
 import type { DashboardStats, RoomHistoryEntry } from "@/services/room.service";
 import { useAuth } from "@/context/AuthContext";
 import { StudioHardwareModal } from "@/components/StudioHardwareModal";
@@ -86,17 +87,23 @@ export default function DashboardPage() {
 
   const handleJoinRoom = async (e: React.SyntheticEvent) => {
     e.preventDefault();
-    const cleanId = roomId.trim().toLowerCase();
+    const cleanId = extractRoomCode(roomId);
     if (!cleanId || isJoining) return;
 
     setJoinError("");
     setIsJoining(true);
     try {
-      await roomService.checkRoomExists(cleanId);
-      router.push(`/dashboard/room/${cleanId}`);
+      // Navigate to the server's canonical code, not the raw input.
+      const { code } = await roomService.checkRoomExists(cleanId);
+      router.push(`/dashboard/room/${encodeURIComponent(code || cleanId)}`);
     } catch (err) {
       console.warn("Room check failed:", err);
-      setJoinError("Room not found. Check the ID and try again.");
+      const status = (err as { response?: { status?: number } })?.response?.status;
+      setJoinError(
+        status === 404
+          ? "Room not found. Check the ID and try again."
+          : "Could not check the room right now. Please try again."
+      );
     } finally {
       setIsJoining(false);
     }
@@ -125,8 +132,9 @@ export default function DashboardPage() {
   const formatMinutes = (minutes?: number) => {
     if (!minutes && minutes !== 0) return "0";
     if (minutes >= 60) {
-      const hrs = Math.round(minutes / 60);
-      return `${hrs.toLocaleString()} hrs`;
+      // 90 min -> "1.5 hrs" (rounding to whole hours showed 90 min as "2 hrs")
+      const hrs = Math.round((minutes / 60) * 10) / 10;
+      return `${hrs.toLocaleString()} ${hrs === 1 ? "hr" : "hrs"}`;
     }
     return `${minutes} min`;
   };
@@ -498,7 +506,7 @@ export default function DashboardPage() {
                   </div>
 
                   <span className={styles.durationPill}>
-                    {entry.durationMinutes} min call
+                    {entry.durationMinutes < 1 ? "<1" : entry.durationMinutes} min call
                   </span>
                   <button
                     type="button"

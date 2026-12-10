@@ -5,6 +5,7 @@ import app from "./app";
 import { initSocketServer, closeRedisClients } from "./socket";
 import { logger } from "./utils/logger";
 import { prisma } from "./config/prisma";
+import { checkDatabaseSchema, checkProductionConfig } from "./config/startupChecks";
 
 // Prefer IPv4 for DNS resolution to avoid ENETUNREACH on cloud platforms (e.g. Render) without IPv6 routes
 if (dns.setDefaultResultOrder) {
@@ -21,10 +22,17 @@ const io = initSocketServer(server);
 server.listen(PORT, async () => {
     logger.info(`Server running on http://localhost:${PORT}`);
 
+    // Deployment guardrails: loud warnings for missed production steps
+    checkProductionConfig();
+    await checkDatabaseSchema();
+
     // Reconcile any open RoomParticipant records from prior crash/restart (BUG-007)
     try {
+        // Single instance: every open row is an orphan of the previous run.
+        // Multi-instance (Redis): other instances own live rows, so only close clearly stale ones.
+        const staleBefore = new Date(Date.now() - 12 * 60 * 60 * 1000);
         const closedCount = await prisma.roomParticipant.updateMany({
-            where: { leftAt: null },
+            where: process.env.REDIS_URL ? { leftAt: null, joinedAt: { lt: staleBefore } } : { leftAt: null },
             data: { leftAt: new Date() },
         });
         if (closedCount.count > 0) {
@@ -55,7 +63,9 @@ const gracefulShutdown = async (signal: string) => {
             });
         });
 
-        // 2. Stop accepting new HTTP requests
+        // 2. Stop accepting new HTTP requests (io.close() may already have closed it; ignore that error)
+        //    and drop idle keep-alive sockets so they don't hold the process open until the force-exit.
+        server.closeIdleConnections();
         await new Promise<void>((resolve) => {
             server.close(() => {
                 logger.info("[Shutdown] HTTP server closed.");
@@ -90,4 +100,8 @@ process.on("SIGINT", () => {
         logger.error({ err }, "[Shutdown] Error in SIGINT handler");
         process.exit(1);
     });
+});
+// Log async errors that escape a handler instead of letting Node crash the whole call server.
+process.on("unhandledRejection", (reason) => {
+    logger.error({ err: reason }, "[Process] Unhandled promise rejection");
 });

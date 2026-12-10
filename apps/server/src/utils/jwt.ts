@@ -13,6 +13,10 @@ export interface JwtPayload {
     userId: string;
     name ?:string;
     email: string;
+    /** Session id (refresh + access tokens issued for one device share it). */
+    sid?: string;
+    /** Expiry (seconds since epoch), set by jsonwebtoken. */
+    exp?: number;
 }
 
 const getJwtSecret = (): string => {

@@ -6,6 +6,14 @@ import Redis from "ioredis";
 import { isOriginAllowed } from "../config/cors";
 import { prisma } from "../config/prisma";
 import { verifyAccessToken } from "../utils/jwt";
+import {
+    InMemoryRoomStateStore,
+    RedisRoomStateStore,
+    type PollItem,
+    type RoomStateStore,
+    type WaitingGuest,
+    type WhiteboardElement,
+} from "./roomState";
 
 let redisPubClient: Redis | null = null;
 let redisSubClient: Redis | null = null;
@@ -32,55 +40,30 @@ interface JoinRoomPayload {
     isAudioMuted?: boolean;
 }
 
-export interface WhiteboardPoint {
-    x: number;
-    y: number;
-}
+export type { WhiteboardPoint, WhiteboardElement, PollOption, PollItem, WaitingGuest } from "./roomState";
 
-export interface WhiteboardElement {
-    id: string;
-    type: "path" | "line" | "rect" | "circle";
-    tool: "pen" | "highlighter" | "eraser" | "line" | "rect" | "circle";
-    color: string;
-    size: number;
-    points?: WhiteboardPoint[];
-    startX?: number;
-    startY?: number;
-    endX?: number;
-    endY?: number;
-    userId?: string;
-}
+// Payload limits for room-scoped events
+const MAX_NAME_LENGTH = 50;
+const MAX_REACTION_LENGTH = 16;
+const MAX_NOTES_LENGTH = 50_000;
+const MAX_POLL_QUESTION_LENGTH = 300;
+const MAX_POLL_OPTION_LENGTH = 200;
+const MAX_POLL_OPTIONS = 10;
+const MAX_WHITEBOARD_ELEMENT_BYTES = 64 * 1024;
+const WHITEBOARD_ELEMENT_TYPES = new Set(["path", "line", "rect", "circle"]);
 
-// In-memory whiteboard elements history per room (up to 2000 elements)
-const roomWhiteboardHistory = new Map<string, WhiteboardElement[]>();
+const sanitizeName = (value: unknown): string =>
+    String(value ?? "").trim().slice(0, MAX_NAME_LENGTH);
 
-export interface PollOption {
-    id: string;
-    text: string;
-    votes: number;
-}
-
-export interface PollItem {
-    id: string;
-    question: string;
-    creatorName: string;
-    options: PollOption[];
-    voters?: Record<string, string>; // userId -> optionId
-    createdAt: number;
-}
-
-export interface WaitingGuest {
-    socketId: string;
-    userId: string;
-    name: string;
-    requestedAt: number;
-}
-
-// In-memory polls, shared notes, and waiting room state per room
-const roomPolls = new Map<string, PollItem[]>();
-const roomNotes = new Map<string, string>();
-const waitingRooms = new Set<string>();
-const roomWaitingQueues = new Map<string, WaitingGuest[]>();
+/** Client address; behind one reverse proxy the real IP is the LAST X-Forwarded-For entry. */
+const getClientAddress = (socket: { handshake: { address: string; headers: Record<string, any> } }): string => {
+    const forwarded = socket.handshake.headers["x-forwarded-for"];
+    if (typeof forwarded === "string" && forwarded.trim()) {
+        const parts = forwarded.split(",").map((p) => p.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
+    }
+    return socket.handshake.address;
+};
 
 
 /**
@@ -109,6 +92,10 @@ export const initSocketServer = (server: HttpServer): Server => {
     // Horizontal Scaling: Attach Redis Pub/Sub adapter if REDIS_URL is provided in environment.
     // Falls back gracefully to default in-memory adapter for local dev without errors.
     const redisUrl = process.env.REDIS_URL;
+    let redisAdapterActive = false;
+    // Room state (locks, waiting rooms, polls, notes, whiteboard, kicks). Starts in memory and
+    // switches to Redis once connected, so every instance shares the same room state.
+    let roomStore: RoomStateStore = new InMemoryRoomStateStore();
     if (redisUrl) {
         try {
             redisPubClient = new Redis(redisUrl, {
@@ -121,6 +108,8 @@ export const initSocketServer = (server: HttpServer): Server => {
             Promise.all([redisPubClient.connect(), redisSubClient.connect()])
                 .then(() => {
                     io.adapter(createAdapter(redisPubClient!, redisSubClient!));
+                    redisAdapterActive = true;
+                    roomStore = new RedisRoomStateStore(redisPubClient!);
                     console.log("📡 Socket.IO Redis adapter connected for multi-instance horizontal scaling");
                 })
                 .catch((err) => {
@@ -143,9 +132,8 @@ export const initSocketServer = (server: HttpServer): Server => {
                 socket.handshake.headers?.authorization?.replace("Bearer ", "");
 
             if (!token) {
-                const guestName = (socket.handshake.auth?.guestName as string) || "Guest";
                 socket.data.userId = `guest-${crypto.randomUUID().slice(0, 8)}`;
-                socket.data.name = guestName.trim() || "Guest";
+                socket.data.name = sanitizeName(socket.handshake.auth?.guestName) || "Guest";
                 socket.data.email = "";
                 socket.data.isGuest = true;
                 return next();
@@ -175,9 +163,8 @@ export const initSocketServer = (server: HttpServer): Server => {
             next();
         } catch (err) {
             console.warn("Token verification failed or expired; falling back gracefully to guest session:", err);
-            const guestName = (socket.handshake.auth?.guestName as string) || "Guest";
             socket.data.userId = `guest-${crypto.randomUUID().slice(0, 8)}`;
-            socket.data.name = guestName.trim() || "Guest";
+            socket.data.name = sanitizeName(socket.handshake.auth?.guestName) || "Guest";
             socket.data.email = "";
             socket.data.isGuest = true;
             next();
@@ -204,8 +191,92 @@ export const initSocketServer = (server: HttpServer): Server => {
         }
     };
 
-    // Set of currently locked rooms (in-memory, synchronized across sockets)
-    const lockedRooms = new Set<string>();
+    // Closes the exact RoomParticipant row this socket created on join. Falls back to
+    // the newest open row for that user when the id is unknown (e.g. older sockets).
+    const closeSocketParticipation = async (s: { data: any }, roomCode: string) => {
+        const participantId = s.data.participantId as string | undefined;
+        s.data.participantId = undefined;
+        if (participantId) {
+            await prisma.roomParticipant.updateMany({
+                where: { id: participantId, leftAt: null },
+                data: { leftAt: new Date() },
+            });
+            return;
+        }
+        if (s.data.userId) {
+            await closeOpenParticipation(roomCode, s.data.userId);
+        }
+    };
+
+    // ── Cross-instance eviction ────────────────────────────────────────────────
+    // A socket's `data` can only be changed on the server instance that owns it (RemoteSocket
+    // objects from fetchSockets are read-only copies). Evictions therefore run locally on the
+    // owning instance; other instances are reached via serverSideEmit.
+    const evictLocalSocket = async (socketId: string, roomId: string) => {
+        const target = io.sockets.sockets.get(socketId);
+        if (!target || target.data.roomId !== roomId) return;
+        target.data.roomId = undefined;
+        target.data.roomDbId = undefined;
+        target.data.isHost = false;
+        await target.leave(roomId);
+        await closeSocketParticipation(target, roomId);
+    };
+
+    const evictSocket = async (socketId: string, roomId: string) => {
+        if (io.sockets.sockets.has(socketId)) {
+            await evictLocalSocket(socketId, roomId);
+        } else if (redisAdapterActive) {
+            io.serverSideEmit("supercall:evict-socket", { socketId, roomId });
+        }
+    };
+
+    const evictLocalRoom = async (roomId: string) => {
+        const localIds = Array.from(io.of("/").adapter.rooms.get(roomId) || []);
+        for (const id of localIds) {
+            try {
+                await evictLocalSocket(id, roomId);
+            } catch (err) {
+                console.error("Failed to evict socket from ended room:", err);
+            }
+        }
+    };
+
+    io.on("supercall:evict-socket", (payload: { socketId: string; roomId: string }) => {
+        void evictLocalSocket(payload.socketId, payload.roomId).catch((err) =>
+            console.error("Remote evict-socket failed:", err)
+        );
+    });
+    io.on("supercall:evict-room", (payload: { roomId: string }) => {
+        void evictLocalRoom(payload.roomId).catch((err) => console.error("Remote evict-room failed:", err));
+    });
+
+    // Drops every piece of stored state for a room.
+    const clearRoomState = (roomId: string) => roomStore.clearRoom(roomId);
+
+    // True when `socketId` has actually joined `roomId` (not merely waiting).
+    const isSocketInRoom = async (roomId: string, socketId: string): Promise<boolean> => {
+        if (io.of("/").adapter.rooms.get(roomId)?.has(socketId)) return true;
+        if (!redisAdapterActive) return false;
+        const sockets = await io.in(roomId).fetchSockets();
+        return sockets.some((s) => s.id === socketId);
+    };
+
+    const notifyHostsOfQueue = async (roomId: string, extra?: (hostSocket: any) => void) => {
+        const [queue, isWaitingRoomEnabled, socketsInRoom] = await Promise.all([
+            roomStore.getWaitingQueue(roomId),
+            roomStore.isWaitingRoomEnabled(roomId),
+            io.in(roomId).fetchSockets(),
+        ]);
+        socketsInRoom
+            .filter((s) => s.data.isHost)
+            .forEach((hostSocket) => {
+                hostSocket.emit("waiting-queue-update", { queue, isWaitingRoomEnabled });
+                extra?.(hostSocket);
+            });
+    };
+
+    const removeFromWaitingQueue = (roomId: string, socketId: string): Promise<WaitingGuest | undefined> =>
+        roomStore.removeWaitingGuest(roomId, socketId);
 
     const resolveJoinUserName = async (
         socket: any,
@@ -303,7 +374,14 @@ export const initSocketServer = (server: HttpServer): Server => {
         console.log(`🔌 Client connected: ${socket.id}`);
 
         // 1. Join Room
-        socket.on("join-room", async (payload: JoinRoomPayload) => {
+        socket.on("join-room", (payload: JoinRoomPayload) => {
+            void handleJoinRoom(payload).catch((err) => {
+                console.error("Error handling join-room:", err);
+                socket.emit("error", { message: "Could not join the room. Please try again." });
+            });
+        });
+
+        const handleJoinRoom = async (payload: JoinRoomPayload) => {
             const rawRoomId = payload?.roomId;
             const raw = String(rawRoomId || "").trim();
             const clean = raw
@@ -382,8 +460,39 @@ export const initSocketServer = (server: HttpServer): Server => {
 
             const canonicalRoomCode = room.code.toLowerCase().trim();
 
+            // Already joined this exact room on this socket: just re-sync state, don't duplicate rows/broadcasts.
+            if (socket.data.roomId === canonicalRoomCode && socket.rooms.has(canonicalRoomCode)) {
+                socket.emit("room-info", {
+                    roomId: canonicalRoomCode,
+                    isHost: Boolean(socket.data.isHost),
+                    isLocked: await roomStore.isLocked(canonicalRoomCode),
+                    hostId: room.hostId,
+                });
+                socket.emit("room-users", {
+                    roomId: canonicalRoomCode,
+                    users: await getRoomPeerUsers(io, canonicalRoomCode, socket.id, userId),
+                });
+                return;
+            }
+
+            // Joining a different room: leave the previous one (or its waiting queue) first.
+            if (socket.data.roomId || socket.data.waitingRoomId) {
+                await handleLeaveRoom();
+            }
+
+            // Host status is always re-derived from the DB for the room being joined.
+            socket.data.isHost = false;
             const isHost = room.hostId === userId;
-            if (lockedRooms.has(canonicalRoomCode) && !isHost) {
+
+            if (!isHost && (await roomStore.isKickedUser(canonicalRoomCode, userId))) {
+                socket.emit("kicked-by-host", {
+                    roomId: canonicalRoomCode,
+                    message: "You were removed from this meeting by the host.",
+                });
+                return;
+            }
+
+            if (!isHost && (await roomStore.isLocked(canonicalRoomCode))) {
                 console.warn(`🔒 Rejected join-room: room ${canonicalRoomCode} is locked by host`);
                 socket.emit("room-locked", {
                     roomId: canonicalRoomCode,
@@ -393,44 +502,36 @@ export const initSocketServer = (server: HttpServer): Server => {
             }
 
             // Waiting Room check (Google Meet / Zoom Knock-to-Join)
-            if (waitingRooms.has(canonicalRoomCode) && !isHost && !socket.data.isAdmitted) {
-                let queue = roomWaitingQueues.get(canonicalRoomCode);
-                if (!queue) {
-                    queue = [];
-                    roomWaitingQueues.set(canonicalRoomCode, queue);
-                }
-                const existingIdx = queue.findIndex((g) => g.userId === userId || g.socketId === socket.id);
+            const needsAdmission =
+                !isHost &&
+                ((await roomStore.isWaitingRoomEnabled(canonicalRoomCode)) ||
+                    (Boolean(socket.data.isGuest) &&
+                        (await roomStore.isKickedGuestAddress(canonicalRoomCode, getClientAddress(socket)))));
+
+            if (needsAdmission && !(await roomStore.isAdmitted(canonicalRoomCode, socket.id))) {
                 const guestEntry: WaitingGuest = {
                     socketId: socket.id,
                     userId,
                     name: name || "Guest",
                     requestedAt: Date.now(),
                 };
-                if (existingIdx >= 0) {
-                    queue[existingIdx] = guestEntry;
-                } else {
-                    queue.push(guestEntry);
-                }
+                await roomStore.upsertWaitingGuest(canonicalRoomCode, guestEntry);
 
-                socket.data.roomId = canonicalRoomCode;
-                socket.data.isGuestWaiting = true;
+                // Waiting sockets are NOT in the room: roomId stays unset so no in-room event is accepted.
+                socket.data.waitingRoomId = canonicalRoomCode;
 
+                const hostPresent = (await io.in(canonicalRoomCode).fetchSockets()).some((s) => s.data.isHost);
                 socket.emit("waiting-room-pending", {
                     roomId: canonicalRoomCode,
-                    message: "Waiting for the host to admit you to the meeting...",
+                    hostPresent,
+                    message: hostPresent
+                        ? "Waiting for the host to admit you to the meeting..."
+                        : "The host isn't in the meeting yet. You'll be let in when the host joins and admits you.",
                 });
 
-                // Notify all hosts in room
-                const socketsInRoom = await io.in(canonicalRoomCode).fetchSockets();
-                socketsInRoom
-                    .filter((s) => s.data.isHost)
-                    .forEach((hostSocket) => {
-                        hostSocket.emit("waiting-queue-update", {
-                            queue,
-                            isWaitingRoomEnabled: true,
-                        });
-                        hostSocket.emit("waiting-guest-knock", guestEntry);
-                    });
+                await notifyHostsOfQueue(canonicalRoomCode, (hostSocket) =>
+                    hostSocket.emit("waiting-guest-knock", guestEntry)
+                );
                 return;
             }
 
@@ -449,6 +550,11 @@ export const initSocketServer = (server: HttpServer): Server => {
                 return;
             }
 
+            // The client may have disconnected while we were awaiting the DB.
+            if (!socket.connected) return;
+
+            socket.data.waitingRoomId = undefined;
+            await roomStore.clearAdmitted(canonicalRoomCode, socket.id);
             socket.data.roomId = canonicalRoomCode;
             socket.data.roomDbId = room.id;
             socket.data.isHost = isHost;
@@ -458,9 +564,15 @@ export const initSocketServer = (server: HttpServer): Server => {
             await socket.join(canonicalRoomCode);
             if (!socket.data.isGuest) {
                 try {
-                    await prisma.roomParticipant.create({
+                    const participant = await prisma.roomParticipant.create({
                         data: { roomId: room.id, userId },
                     });
+                    socket.data.participantId = participant.id;
+                    if (!socket.connected) {
+                        // Disconnected during the insert; the leave handler already ran without this id.
+                        await closeSocketParticipation(socket, canonicalRoomCode);
+                        return;
+                    }
                 } catch (dbErr) {
                     console.error("Failed to record room participant in DB:", dbErr);
                 }
@@ -470,7 +582,7 @@ export const initSocketServer = (server: HttpServer): Server => {
             socket.emit("room-info", {
                 roomId: canonicalRoomCode,
                 isHost,
-                isLocked: lockedRooms.has(canonicalRoomCode),
+                isLocked: await roomStore.isLocked(canonicalRoomCode),
                 hostId: room.hostId,
             });
 
@@ -493,27 +605,45 @@ export const initSocketServer = (server: HttpServer): Server => {
 
             // Replay polls history
             socket.emit("room-polls-history", {
-                polls: roomPolls.get(canonicalRoomCode) || [],
+                polls: await roomStore.getPolls(canonicalRoomCode),
             });
 
             // Replay shared meeting notes
             socket.emit("notes-history", {
-                notes: roomNotes.get(canonicalRoomCode) || "",
+                notes: await roomStore.getNotes(canonicalRoomCode),
             });
 
             // If host, send current waiting room queue
             if (isHost) {
                 socket.emit("waiting-queue-update", {
-                    queue: roomWaitingQueues.get(canonicalRoomCode) || [],
-                    isWaitingRoomEnabled: waitingRooms.has(canonicalRoomCode),
+                    queue: await roomStore.getWaitingQueue(canonicalRoomCode),
+                    isWaitingRoomEnabled: await roomStore.isWaitingRoomEnabled(canonicalRoomCode),
                 });
             }
-        });
+        };
 
         // 1b. Update participant display name (e.g. guest sets name in Green Room lobby)
-        socket.on("update-name", ({ name }: { name: string }) => {
-            if (name && typeof name === "string" && name.trim()) {
-                const cleanName = name.trim();
+        socket.on("update-name", (payload: { name: string }) => {
+            if (isRateLimited("update-name", 5, 10000)) return;
+            void handleUpdateName(payload).catch((err) => console.error("Error handling update-name:", err));
+        });
+
+        const handleUpdateName = async (payload: { name: string }) => {
+            let cleanName = sanitizeName(payload?.name);
+            const currentRoom = socket.data.roomId as string | undefined;
+            if (cleanName && currentRoom && !socket.data.isHost) {
+                // Non-hosts may not take the host's display name (impersonation). fetchSockets
+                // covers hosts connected to other server instances too.
+                const hostNames = new Set(
+                    (await io.in(currentRoom).fetchSockets())
+                        .filter((s) => s.data.isHost)
+                        .map((s) => String(s.data.name || "").trim().toLowerCase())
+                );
+                if (hostNames.has(cleanName.toLowerCase())) {
+                    cleanName = `${cleanName.slice(0, MAX_NAME_LENGTH - 8)} (guest)`;
+                }
+            }
+            if (cleanName) {
                 socket.data.name = cleanName;
                 const roomId = socket.data.roomId;
                 if (roomId) {
@@ -525,14 +655,28 @@ export const initSocketServer = (server: HttpServer): Server => {
                     });
                 }
             }
-        });
+        };
 
         // 2. Leave Room
-        const handleLeaveRoom = async () => {
-            const { roomId, userId } = socket.data;
+        async function handleLeaveRoom() {
+            const { roomId, userId, waitingRoomId } = socket.data;
+            const wasHost = Boolean(socket.data.isHost);
+
+            // A socket still waiting for admission: drop it from the queue only.
+            if (waitingRoomId) {
+                socket.data.waitingRoomId = undefined;
+                if (await removeFromWaitingQueue(waitingRoomId, socket.id)) {
+                    await notifyHostsOfQueue(waitingRoomId);
+                }
+            }
 
             if (roomId && userId) {
                 console.log(`🚪 User ${userId} leaving room: ${roomId}`);
+                // Clear room info first so concurrent handlers stop accepting events for this socket
+                socket.data.roomId = undefined;
+                socket.data.roomDbId = undefined;
+                socket.data.isHost = false;
+
                 await socket.leave(roomId);
 
                 // Broadcast user-left to others in the room
@@ -541,24 +685,39 @@ export const initSocketServer = (server: HttpServer): Server => {
                     userId,
                 });
 
-                await closeOpenParticipation(roomId, userId);
+                await closeSocketParticipation(socket, roomId);
 
-                // Clear room info from socket.data while preserving authenticated user identity
-                socket.data.roomId = undefined;
-                socket.data.roomDbId = undefined;
+                // Last host gone: waiting guests would otherwise wait forever without knowing why.
+                if (wasHost) {
+                    const queue = await roomStore.getWaitingQueue(roomId);
+                    if (queue.length > 0) {
+                        const hostStillHere = (await io.in(roomId).fetchSockets()).some((s) => s.data.isHost);
+                        if (!hostStillHere) {
+                            for (const guest of queue) {
+                                io.to(guest.socketId).emit("waiting-room-pending", {
+                                    roomId,
+                                    hostPresent: false,
+                                    message: "The host has left the meeting. You'll be let in if the host returns and admits you.",
+                                });
+                            }
+                        }
+                    }
+                }
 
-                // Clean up whiteboard history if room stays empty for 5 minutes
+                // Clean up all in-memory room state if the room stays empty for 5 minutes
                 const remainingSockets = await io.in(roomId).fetchSockets();
                 if (remainingSockets.length === 0) {
-                    setTimeout(async () => {
-                        const check = await io.in(roomId).fetchSockets();
-                        if (check.length === 0) {
-                            roomWhiteboardHistory.delete(roomId);
-                        }
-                    }, 5 * 60 * 1000);
+                    setTimeout(() => {
+                        io.in(roomId)
+                            .fetchSockets()
+                            .then((check) => {
+                                if (check.length === 0) return clearRoomState(roomId);
+                            })
+                            .catch((err) => console.error("Room cleanup check failed:", err));
+                    }, 5 * 60 * 1000).unref();
                 }
             }
-        };
+        }
 
         socket.on("leave-room", () => {
             void handleLeaveRoom().catch((err) => console.error("Error handling leave-room:", err));
@@ -584,50 +743,52 @@ export const initSocketServer = (server: HttpServer): Server => {
             return false;
         };
 
-        // 3. WebRTC Signaling Relays (Enforce that sender is in an active room)
-        socket.on("offer", (payload: { to: string; offer: any; userId?: string; name?: string }) => {
-            if (!socket.data.roomId) return;
+        // 3. WebRTC Signaling Relays — only between sockets that have joined the SAME room.
+        const relaySignal = (event: "offer" | "answer" | "ice-candidate", to: unknown, data: Record<string, unknown>) => {
+            const roomId = socket.data.roomId as string | undefined;
+            if (!roomId || typeof to !== "string" || !to || to === socket.id) return;
             if (isRateLimited("signaling", 60, 3000)) {
-                socket.emit("rate-limit", { action: "offer", message: "Signaling rate limit exceeded. Please wait." });
+                socket.emit("rate-limit", { action: event, message: "Signaling rate limit exceeded. Please wait." });
                 return;
             }
-            const { to, offer } = payload;
-            if (!to || !offer) return;
-            io.to(to).emit("offer", {
+            // Fast path keeps relay order intact for local peers.
+            if (io.of("/").adapter.rooms.get(roomId)?.has(to)) {
+                io.to(to).emit(event, data);
+                return;
+            }
+            if (!redisAdapterActive) return;
+            void isSocketInRoom(roomId, to)
+                .then((ok) => {
+                    if (ok) io.to(to).emit(event, data);
+                })
+                .catch((err) => console.error(`Failed to relay ${event}:`, err));
+        };
+
+        socket.on("offer", (payload: { to: string; offer: any }) => {
+            if (!payload?.offer) return;
+            relaySignal("offer", payload.to, {
                 from: socket.id,
-                offer,
-                userId: socket.data.userId || payload.userId,
-                name: socket.data.name || payload.name,
+                offer: payload.offer,
+                userId: socket.data.userId,
+                name: socket.data.name,
             });
         });
 
-        socket.on("answer", (payload: { to: string; answer: any; userId?: string; name?: string }) => {
-            if (!socket.data.roomId) return;
-            if (isRateLimited("signaling", 60, 3000)) {
-                socket.emit("rate-limit", { action: "answer", message: "Signaling rate limit exceeded. Please wait." });
-                return;
-            }
-            const { to, answer } = payload;
-            if (!to || !answer) return;
-            io.to(to).emit("answer", {
+        socket.on("answer", (payload: { to: string; answer: any }) => {
+            if (!payload?.answer) return;
+            relaySignal("answer", payload.to, {
                 from: socket.id,
-                answer,
-                userId: socket.data.userId || payload.userId,
-                name: socket.data.name || payload.name,
+                answer: payload.answer,
+                userId: socket.data.userId,
+                name: socket.data.name,
             });
         });
 
         socket.on("ice-candidate", (payload: { to: string; candidate: any }) => {
-            if (!socket.data.roomId) return;
-            if (isRateLimited("signaling", 60, 3000)) {
-                socket.emit("rate-limit", { action: "ice-candidate", message: "Signaling rate limit exceeded. Please wait." });
-                return;
-            }
-            const { to, candidate } = payload;
-            if (!to || !candidate) return;
-            io.to(to).emit("ice-candidate", {
+            if (!payload?.candidate) return;
+            relaySignal("ice-candidate", payload.to, {
                 from: socket.id,
-                candidate,
+                candidate: payload.candidate,
             });
         });
 
@@ -675,16 +836,12 @@ export const initSocketServer = (server: HttpServer): Server => {
                 return;
             }
 
-            const currentlyLocked = lockedRooms.has(roomId);
-            if (currentlyLocked) {
-                lockedRooms.delete(roomId);
-            } else {
-                lockedRooms.add(roomId);
-            }
-            const isLocked = !currentlyLocked;
-
-            console.log(`🔒 Room ${roomId} lock toggled by host: isLocked = ${isLocked}`);
-            io.to(roomId).emit("room-lock-changed", { roomId, isLocked });
+            void (async () => {
+                const isLocked = !(await roomStore.isLocked(roomId));
+                await roomStore.setLocked(roomId, isLocked);
+                console.log(`🔒 Room ${roomId} lock toggled by host: isLocked = ${isLocked}`);
+                io.to(roomId).emit("room-lock-changed", { roomId, isLocked });
+            })().catch((err) => console.error("Error toggling room lock:", err));
         });
 
         socket.on("host-mute-peer", (payload: { targetSocketId: string }) => {
@@ -696,11 +853,16 @@ export const initSocketServer = (server: HttpServer): Server => {
             const { targetSocketId } = payload;
             if (!targetSocketId) return;
 
-            console.log(`🔇 Host ${socket.id} muted participant ${targetSocketId} in room ${roomId}`);
-            io.to(targetSocketId).emit("muted-by-host", {
-                roomId,
-                message: "You were muted by the meeting host.",
-            });
+            void isSocketInRoom(roomId, targetSocketId)
+                .then((inRoom) => {
+                    if (!inRoom) return;
+                    console.log(`🔇 Host ${socket.id} muted participant ${targetSocketId} in room ${roomId}`);
+                    io.to(targetSocketId).emit("muted-by-host", {
+                        roomId,
+                        message: "You were muted by the meeting host.",
+                    });
+                })
+                .catch((err) => console.error("Error handling host-mute-peer:", err));
         });
 
         socket.on("host-mute-all", () => {
@@ -717,13 +879,17 @@ export const initSocketServer = (server: HttpServer): Server => {
             });
         });
 
-        socket.on("host-kick-peer", async (payload: { targetSocketId: string }) => {
+        socket.on("host-kick-peer", (payload: { targetSocketId: string }) => {
+            void handleKick(payload).catch((err) => console.error("Error handling host-kick-peer:", err));
+        });
+
+        const handleKick = async (payload: { targetSocketId: string }) => {
             const { roomId, isHost } = socket.data;
             if (!roomId || !isHost) {
                 socket.emit("error", { message: "Only the room host can remove participants" });
                 return;
             }
-            const { targetSocketId } = payload;
+            const targetSocketId = payload?.targetSocketId;
             if (!targetSocketId || targetSocketId === socket.id) return;
 
             const targetSockets = await io.in(roomId).fetchSockets();
@@ -736,20 +902,30 @@ export const initSocketServer = (server: HttpServer): Server => {
                     message: "You have been removed from the meeting by the host.",
                 });
 
-                // Evict target socket from room and close DB participation
-                target.leave(roomId);
+                // Kicked guests: future guest joins from the same address need host approval
+                if (target.data.isGuest) {
+                    await roomStore.addKickedGuestAddress(roomId, getClientAddress(target as any));
+                }
+
+                // Block immediate rejoin by the same account
+                if (target.data.userId) {
+                    await roomStore.addKickedUser(roomId, target.data.userId);
+                }
+
                 socket.to(roomId).emit("user-left", {
                     socketId: target.id,
                     userId: target.data.userId,
                 });
-                if (target.data.userId) {
-                    await closeOpenParticipation(roomId, target.data.userId);
-                }
-                target.data.roomId = undefined;
+                // Evict on the instance that owns the socket (closes its DB participation too)
+                await evictSocket(target.id, roomId);
             }
+        };
+
+        socket.on("host-end-meeting", () => {
+            void handleEndMeeting().catch((err) => console.error("Error handling host-end-meeting:", err));
         });
 
-        socket.on("host-end-meeting", async () => {
+        const handleEndMeeting = async () => {
             const { roomId, isHost } = socket.data;
             if (!roomId || !isHost) {
                 socket.emit("error", { message: "Only the room host can end the meeting for all." });
@@ -762,24 +938,22 @@ export const initSocketServer = (server: HttpServer): Server => {
                 message: "The meeting was ended by the host.",
             });
 
-            // Close DB participations and remove all sockets from room
-            const roomSockets = await io.in(roomId).fetchSockets();
-            for (const s of roomSockets) {
-                if (s.data.userId) {
-                    await closeOpenParticipation(roomId, s.data.userId);
-                }
-                s.leave(roomId);
-                s.data.roomId = undefined;
+            // Remove everyone (on every instance) and close their DB participations
+            const waitingGuests = await roomStore.getWaitingQueue(roomId);
+            if (redisAdapterActive) io.serverSideEmit("supercall:evict-room", { roomId });
+            await evictLocalRoom(roomId);
+
+            // Tell anyone still waiting that the meeting is over
+            for (const guest of waitingGuests) {
+                io.to(guest.socketId).emit("denied-by-host", {
+                    roomId,
+                    message: "The meeting has ended.",
+                });
             }
 
-            // Cleanup in-memory room state
-            roomWhiteboardHistory.delete(roomId);
-            roomPolls.delete(roomId);
-            roomNotes.delete(roomId);
-            waitingRooms.delete(roomId);
-            roomWaitingQueues.delete(roomId);
-            lockedRooms.delete(roomId);
-        });
+            // Cleanup stored room state
+            await clearRoomState(roomId);
+        };
 
         // 3d. Raise Hand Interaction
         socket.on("toggle-raise-hand", (payload: { isRaised: boolean }) => {
@@ -800,10 +974,11 @@ export const initSocketServer = (server: HttpServer): Server => {
                 return; // Silently drop excess rapid reactions
             }
             const { roomId, name } = socket.data;
-            const emoji = String(payload?.emoji || "").trim();
+            const emoji = String(payload?.emoji || "").trim().slice(0, MAX_REACTION_LENGTH);
             if (!roomId || !emoji) return;
 
-            io.to(roomId).emit("reaction-received", {
+            // socket.to (not io.to): senders already show their own reaction locally.
+            socket.to(roomId).emit("reaction-received", {
                 id: `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
                 emoji,
                 fromSocketId: socket.id,
@@ -855,52 +1030,63 @@ export const initSocketServer = (server: HttpServer): Server => {
             tool: string;
         }) => {
             const { roomId } = socket.data;
-            if (!roomId || !payload) return;
+            if (!roomId || !payload || typeof payload !== "object") return;
+            if (isRateLimited("whiteboard-draw", 240, 1000)) return;
             // Broadcast live streaming line segment to all other peers in the room
             socket.to(roomId).emit("whiteboard-draw", payload);
         });
 
         socket.on("whiteboard-element-add", (element: WhiteboardElement) => {
             const { roomId, userId } = socket.data;
-            if (!roomId || !element) return;
+            if (!roomId || !element || typeof element !== "object") return;
+            if (isRateLimited("whiteboard-element", 30, 1000)) return;
+            if (!WHITEBOARD_ELEMENT_TYPES.has(element.type)) return;
+            if (element.points !== undefined && !Array.isArray(element.points)) return;
+            let serializedSize = 0;
+            try {
+                serializedSize = JSON.stringify(element).length;
+            } catch {
+                return;
+            }
+            if (serializedSize > MAX_WHITEBOARD_ELEMENT_BYTES) return;
 
             element.userId = userId;
-            let history = roomWhiteboardHistory.get(roomId);
-            if (!history) {
-                history = [];
-                roomWhiteboardHistory.set(roomId, history);
-            }
-            history.push(element);
-            if (history.length > 2000) {
-                history.shift();
-            }
 
-            // Broadcast newly completed element to other peers
+            // Broadcast immediately for low latency, persist in the background
             socket.to(roomId).emit("whiteboard-element-add", element);
+            void roomStore
+                .addWhiteboardElement(roomId, element)
+                .catch((err) => console.error("Failed to store whiteboard element:", err));
         });
 
         socket.on("whiteboard-undo", () => {
-            const { roomId } = socket.data;
+            const { roomId, userId } = socket.data;
             if (!roomId) return;
-            const history = roomWhiteboardHistory.get(roomId);
-            if (history && history.length > 0) {
-                history.pop();
-                io.to(roomId).emit("whiteboard-history", { elements: history });
-            }
+            if (isRateLimited("whiteboard-undo", 10, 2000)) return;
+            // Undo only the caller's own most recent element
+            void roomStore
+                .undoWhiteboard(roomId, userId)
+                .then((history) => {
+                    if (history) io.to(roomId).emit("whiteboard-history", { elements: history });
+                })
+                .catch((err) => console.error("Whiteboard undo failed:", err));
         });
 
         socket.on("whiteboard-clear", () => {
             const { roomId } = socket.data;
             if (!roomId) return;
-            roomWhiteboardHistory.set(roomId, []);
+            if (isRateLimited("whiteboard-clear", 5, 5000)) return;
             io.to(roomId).emit("whiteboard-clear");
+            void roomStore.clearWhiteboard(roomId).catch((err) => console.error("Whiteboard clear failed:", err));
         });
 
         socket.on("whiteboard-request-history", () => {
             const { roomId } = socket.data;
             if (!roomId) return;
-            const history = roomWhiteboardHistory.get(roomId) || [];
-            socket.emit("whiteboard-history", { elements: history });
+            void roomStore
+                .getWhiteboard(roomId)
+                .then((elements) => socket.emit("whiteboard-history", { elements }))
+                .catch((err) => console.error("Whiteboard history failed:", err));
         });
 
         // 3h. Waiting Room Controls
@@ -910,69 +1096,64 @@ export const initSocketServer = (server: HttpServer): Server => {
                 socket.emit("error", { message: "Only the host can toggle the waiting room" });
                 return;
             }
-            if (waitingRooms.has(roomId)) {
-                waitingRooms.delete(roomId);
+            void (async () => {
+                const isEnabled = !(await roomStore.isWaitingRoomEnabled(roomId));
+                await roomStore.setWaitingRoomEnabled(roomId, isEnabled);
+                io.to(roomId).emit("waiting-room-status-changed", { roomId, isEnabled });
+            })().catch((err) => console.error("Error toggling waiting room:", err));
+        });
+
+        // Admit/deny only act on guests that are actually queued for THIS host's room.
+        const handleWaitingDecision = async (targetSocketId: unknown, admit: boolean) => {
+            const { roomId, isHost } = socket.data;
+            if (!roomId || !isHost || typeof targetSocketId !== "string" || !targetSocketId) return;
+
+            // Being in THIS room's queue is what proves the target is waiting for this room.
+            const entry = await removeFromWaitingQueue(roomId, targetSocketId);
+            if (!entry) return;
+            await notifyHostsOfQueue(roomId);
+
+            if (admit) {
+                // Stored (not on socket.data) so it works even if the guest is on another instance.
+                await roomStore.markAdmitted(roomId, targetSocketId);
+                io.to(targetSocketId).emit("admitted-by-host", { roomId });
             } else {
-                waitingRooms.add(roomId);
-            }
-            const isEnabled = waitingRooms.has(roomId);
-            io.to(roomId).emit("waiting-room-status-changed", { roomId, isEnabled });
-        });
-
-        socket.on("host-admit-peer", async (payload: { targetSocketId: string }) => {
-            const { roomId, isHost } = socket.data;
-            if (!roomId || !isHost) return;
-            const { targetSocketId } = payload;
-            if (!targetSocketId) return;
-
-            let queue = roomWaitingQueues.get(roomId) || [];
-            queue = queue.filter((g) => g.socketId !== targetSocketId);
-            roomWaitingQueues.set(roomId, queue);
-
-            const hostSockets = (await io.in(roomId).fetchSockets()).filter((s) => s.data.isHost);
-            hostSockets.forEach((h) => h.emit("waiting-queue-update", { queue, isWaitingRoomEnabled: true }));
-
-            const allSockets = await io.fetchSockets();
-            const targetSocket = allSockets.find((s) => s.id === targetSocketId);
-            if (targetSocket) {
-                targetSocket.data.isAdmitted = true;
-                targetSocket.emit("admitted-by-host", { roomId });
-            }
-        });
-
-        socket.on("host-deny-peer", async (payload: { targetSocketId: string }) => {
-            const { roomId, isHost } = socket.data;
-            if (!roomId || !isHost) return;
-            const { targetSocketId } = payload;
-            if (!targetSocketId) return;
-
-            let queue = roomWaitingQueues.get(roomId) || [];
-            queue = queue.filter((g) => g.socketId !== targetSocketId);
-            roomWaitingQueues.set(roomId, queue);
-
-            const hostSockets = (await io.in(roomId).fetchSockets()).filter((s) => s.data.isHost);
-            hostSockets.forEach((h) => h.emit("waiting-queue-update", { queue, isWaitingRoomEnabled: true }));
-
-            const allSockets = await io.fetchSockets();
-            const targetSocket = allSockets.find((s) => s.id === targetSocketId);
-            if (targetSocket) {
-                targetSocket.emit("denied-by-host", {
+                const local = io.sockets.sockets.get(targetSocketId);
+                if (local && local.data.waitingRoomId === roomId) local.data.waitingRoomId = undefined;
+                io.to(targetSocketId).emit("denied-by-host", {
                     roomId,
                     message: "The host has declined your request to join the meeting.",
                 });
             }
+        };
+
+        socket.on("host-admit-peer", (payload: { targetSocketId: string }) => {
+            void handleWaitingDecision(payload?.targetSocketId, true).catch((err) =>
+                console.error("Error handling host-admit-peer:", err)
+            );
+        });
+
+        socket.on("host-deny-peer", (payload: { targetSocketId: string }) => {
+            void handleWaitingDecision(payload?.targetSocketId, false).catch((err) =>
+                console.error("Error handling host-deny-peer:", err)
+            );
         });
 
         // 3i. Interactive In-Meeting Polls
         socket.on("poll-create", (payload: { question: string; options: string[] }) => {
             const { roomId, name } = socket.data;
-            if (!roomId || !payload?.question || !Array.isArray(payload.options)) return;
-            const validOptions = payload.options.map((o: string) => String(o).trim()).filter(Boolean);
-            if (validOptions.length < 2) return;
+            if (!roomId || typeof payload?.question !== "string" || !Array.isArray(payload.options)) return;
+            if (isRateLimited("poll-create", 3, 10000)) return;
+            const question = payload.question.trim().slice(0, MAX_POLL_QUESTION_LENGTH);
+            const validOptions = payload.options
+                .slice(0, MAX_POLL_OPTIONS)
+                .map((o: string) => String(o).trim().slice(0, MAX_POLL_OPTION_LENGTH))
+                .filter(Boolean);
+            if (!question || validOptions.length < 2) return;
 
             const newPoll: PollItem = {
                 id: `poll-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`,
-                question: payload.question.trim(),
+                question,
                 creatorName: name || "Participant",
                 options: validOptions.map((text: string, idx: number) => ({
                     id: `opt-${idx + 1}`,
@@ -983,42 +1164,33 @@ export const initSocketServer = (server: HttpServer): Server => {
                 createdAt: Date.now(),
             };
 
-            let polls = roomPolls.get(roomId);
-            if (!polls) {
-                polls = [];
-                roomPolls.set(roomId, polls);
-            }
-            polls.unshift(newPoll);
-            if (polls.length > 50) polls.pop();
-
-            io.to(roomId).emit("poll-created", newPoll);
+            void roomStore
+                .addPoll(roomId, newPoll)
+                .then(() => io.to(roomId).emit("poll-created", newPoll))
+                .catch((err) => console.error("Failed to create poll:", err));
         });
 
         socket.on("poll-vote", (payload: { pollId: string; optionId: string }) => {
             const { roomId, userId } = socket.data;
             if (!roomId || !payload?.pollId || !payload?.optionId) return;
 
-            const polls = roomPolls.get(roomId);
-            if (!polls) return;
-            const poll = polls.find((p) => p.id === payload.pollId);
-            if (!poll) return;
-
-            if (!poll.voters) poll.voters = {};
-            poll.voters[userId] = payload.optionId;
-
-            // Recalculate votes
-            poll.options.forEach((opt) => {
-                opt.votes = Object.values(poll.voters || {}).filter((v) => v === opt.id).length;
-            });
-
-            io.to(roomId).emit("poll-updated", poll);
+            if (isRateLimited("poll-vote", 10, 5000)) return;
+            // vote() returns null for unknown polls/options (no fake options can be counted)
+            void roomStore
+                .vote(roomId, String(payload.pollId), userId, String(payload.optionId))
+                .then((poll) => {
+                    if (poll) io.to(roomId).emit("poll-updated", poll);
+                })
+                .catch((err) => console.error("Failed to record vote:", err));
         });
 
         // 3j. Collaborative Live Meeting Notes
         socket.on("notes-update", (payload: { notes: string }) => {
             const { roomId, name } = socket.data;
             if (!roomId || typeof payload?.notes !== "string") return;
-            roomNotes.set(roomId, payload.notes);
+            if (payload.notes.length > MAX_NOTES_LENGTH) return;
+            if (isRateLimited("notes-update", 40, 2000)) return;
+            void roomStore.setNotes(roomId, payload.notes).catch((err) => console.error("Failed to store notes:", err));
             socket.to(roomId).emit("notes-updated", {
                 notes: payload.notes,
                 updatedBy: name || "Participant",

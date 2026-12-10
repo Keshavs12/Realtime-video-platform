@@ -200,11 +200,8 @@ export default function SignupPage() {
       const cleanEmail = formData.email.trim().toLowerCase();
       const response = await verifySignupOtp(cleanEmail, otpCode);
       const data = response?.data?.data || response?.data;
-      const { user, accessToken, refreshToken } = data;
-
-      if (refreshToken) {
-        localStorage.setItem("refreshToken", refreshToken);
-      }
+      // Refresh token arrives only as an httpOnly cookie (never stored in localStorage).
+      const { user, accessToken } = data;
 
       // Auto login user into global AuthContext
       authLogin(user, accessToken);

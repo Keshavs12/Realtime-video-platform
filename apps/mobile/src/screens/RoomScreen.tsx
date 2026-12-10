@@ -14,12 +14,13 @@ import {
   Platform,
   PermissionsAndroid,
   NativeModules,
+  BackHandler,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { io, Socket } from "socket.io-client";
 import { Colors } from "../theme/colors";
 import { useAuth } from "../context/AuthContext";
-import { getSocketBaseUrl, getStoredToken, DEFAULT_API_URL } from "../config/api";
+import { getSocketBaseUrl, getStoredToken, ensureFreshAccessToken, DEFAULT_API_URL } from "../config/api";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useKeepAwake } from "expo-keep-awake";
 import { ChatModal } from "../components/ChatModal";
@@ -70,6 +71,8 @@ export const RoomScreen = ({
 
   const socketRef = useRef<Socket | null>(null);
   const webRTCStageRef = useRef<WebRTCStageWebViewRef | null>(null);
+  const onLeaveRoomRef = useRef(onLeaveRoom);
+  onLeaveRoomRef.current = onLeaveRoom;
   const [tokenState, setTokenState] = useState<string | null>(null);
   const [webViewParticipantCount, setWebViewParticipantCount] = useState<number | null>(null);
 
@@ -95,6 +98,9 @@ export const RoomScreen = ({
 
   // Modals & In-Call Interaction States
   const [chatVisible, setChatVisible] = useState(false);
+  // Socket handlers are registered once; read chat visibility through a ref, not a stale closure.
+  const chatVisibleRef = useRef(false);
+  chatVisibleRef.current = chatVisible;
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
@@ -296,7 +302,8 @@ export const RoomScreen = ({
 
       // 1. Fetch ICE Servers (STUN/TURN)
       const servers = await fetchIceServers();
-      if (isMounted && servers && servers.length > 0) {
+      if (!isMounted) return;
+      if (servers && servers.length > 0) {
         iceServersRef.current = servers;
         setIceServers(servers);
       }
@@ -304,7 +311,19 @@ export const RoomScreen = ({
       // 2. Request local camera & mic (only if native WebRTC is active; WebView handles its own camera in Expo Go)
       if (isNativeWebRTC) {
         const stream = await getLocalMediaStream(true, true);
-        if (isMounted && stream) {
+        if (!isMounted) {
+          // Left the screen while the camera prompt was open: release the devices.
+          stream?.getTracks().forEach((track: any) => track.stop());
+          return;
+        }
+        if (stream) {
+          // Honour the lobby's "join muted" choices before anything is sent to peers.
+          stream.getAudioTracks().forEach((track: any) => {
+            track.enabled = !initialAudioMuted;
+          });
+          stream.getVideoTracks().forEach((track: any) => {
+            track.enabled = !initialVideoMuted;
+          });
           localStreamRef.current = stream;
           setLocalStream(stream);
 
@@ -327,7 +346,9 @@ export const RoomScreen = ({
 
       // 3. Connect to Socket.IO signaling server
       const socketUrl = await getSocketBaseUrl();
-      const token = await getStoredToken();
+      // Refresh first: an expired access token makes the server treat the host as a guest.
+      const token = user ? await ensureFreshAccessToken() : await getStoredToken();
+      if (!isMounted) return;
       const cleanRoomCode = roomCode.replace(/[^a-zA-Z0-9_-]/g, "").trim().toLowerCase();
 
       const socket = io(socketUrl, {
@@ -502,6 +523,8 @@ export const RoomScreen = ({
               offer,
               name: name || "Participant",
               iceServers: iceServersRef.current,
+              // Lets the WebView resolve offer collisions the same way the web client does.
+              selfId: socket.id,
             });
             return;
           }
@@ -642,7 +665,7 @@ export const RoomScreen = ({
             isLocal: false,
           };
           setMessages((prev) => [...prev, newMsg]);
-          setUnreadCount((c) => (chatVisible ? 0 : c + 1));
+          setUnreadCount((c) => (chatVisibleRef.current ? 0 : c + 1));
         }
       );
 
@@ -727,42 +750,75 @@ export const RoomScreen = ({
             track.enabled = false;
           });
         }
+        // WebView (Expo Go) mode has no localStreamRef; mute inside the WebView instead.
+        webRTCStageRef.current?.toggleAudio(true);
+        socket.emit("media-status-change", { isAudioMuted: true });
         Alert.alert("Host Action", message || "You have been muted by the host.");
       });
 
       socket.on("kicked-by-host", ({ message }: { message: string }) => {
         Alert.alert("Meeting Notice", message || "You were removed from the meeting.", [
-          { text: "OK", onPress: onLeaveRoom },
+          { text: "OK", onPress: () => onLeaveRoomRef.current() },
         ]);
       });
 
       socket.on("meeting-ended", ({ message }: { message: string }) => {
         Alert.alert("Meeting Ended", message || "The meeting was ended by the host.", [
-          { text: "OK", onPress: onLeaveRoom },
+          { text: "OK", onPress: () => onLeaveRoomRef.current() },
         ]);
       });
 
       // Room errors
       socket.on("room-not-found", () => {
         Alert.alert("Room Not Found", "This meeting room does not exist.", [
-          { text: "Leave", onPress: onLeaveRoom },
+          { text: "Leave", onPress: () => onLeaveRoomRef.current() },
         ]);
       });
 
       socket.on("room-full", () => {
         Alert.alert("Room Full", "This meeting room is at maximum capacity.", [
-          { text: "Leave", onPress: onLeaveRoom },
+          { text: "Leave", onPress: () => onLeaveRoomRef.current() },
         ]);
       });
 
       socket.on("room-locked", () => {
         Alert.alert("Room Locked", "This meeting room is locked by the host.", [
-          { text: "Leave", onPress: onLeaveRoom },
+          { text: "Leave", onPress: () => onLeaveRoomRef.current() },
+        ]);
+      });
+
+      // Waiting room (guest side): wait for the host, then re-join once admitted.
+      socket.on("waiting-room-pending", ({ message }: { message?: string }) => {
+        if (!isMounted) return;
+        Alert.alert("Waiting Room", message || "Waiting for the host to admit you to the meeting...", [
+          { text: "Leave", style: "destructive", onPress: () => onLeaveRoomRef.current() },
+          { text: "Keep Waiting", style: "cancel" },
+        ]);
+      });
+
+      socket.on("admitted-by-host", () => {
+        if (!isMounted) return;
+        emitJoin();
+      });
+
+      socket.on("denied-by-host", ({ message }: { message?: string }) => {
+        if (!isMounted) return;
+        Alert.alert("Not Admitted", message || "The host declined your request to join.", [
+          { text: "OK", onPress: () => onLeaveRoomRef.current() },
+        ]);
+      });
+
+      // Waiting room (host side): admit or deny guests who knock.
+      socket.on("waiting-guest-knock", (guest: { socketId: string; name?: string }) => {
+        if (!isMounted || !guest?.socketId) return;
+        Alert.alert("Guest Waiting", `${guest.name || "A guest"} wants to join the meeting.`, [
+          { text: "Deny", style: "destructive", onPress: () => socket.emit("host-deny-peer", { targetSocketId: guest.socketId }) },
+          { text: "Admit", onPress: () => socket.emit("host-admit-peer", { targetSocketId: guest.socketId }) },
         ]);
       });
     };
 
-    setupCall();
+    setupCall().catch((err) => console.warn("[Call] Setup failed:", err));
 
     return () => {
       isMounted = false;
@@ -808,7 +864,9 @@ export const RoomScreen = ({
         socketRef.current.disconnect();
       }
     };
-  }, [roomCode, user?.id, user?.name, createPeerConnection, onLeaveRoom]);
+    // onLeaveRoom is read through a ref: it is an inline prop recreated on every parent render,
+    // and depending on it would tear down and rebuild the whole call each time.
+  }, [roomCode, user?.id, user?.name, createPeerConnection]);
 
   // Audio mute toggle
   const toggleAudio = () => {
@@ -1217,6 +1275,16 @@ export const RoomScreen = ({
     setSummaryModalVisible(true);
   };
 
+  // Android hardware back: confirm and leave properly instead of backgrounding a live call.
+  const handleEndCallRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      handleEndCallRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, []);
+
   const handleEndCall = () => {
     const buttons: any[] = [{ text: "Cancel", style: "cancel" }];
 
@@ -1252,6 +1320,7 @@ export const RoomScreen = ({
       buttons
     );
   };
+  handleEndCallRef.current = handleEndCall;
 
   const formatTimer = (secs: number) => {
     const m = Math.floor(secs / 60);
@@ -1892,13 +1961,13 @@ export const RoomScreen = ({
           setPinnedSocketId(socketId === pinnedSocketId ? null : socketId);
         }}
         onMuteParticipant={(socketId) => {
-          socketRef.current?.emit("mute-participant", { targetSocketId: socketId });
+          socketRef.current?.emit("host-mute-peer", { targetSocketId: socketId });
         }}
         onKickParticipant={(socketId) => {
-          socketRef.current?.emit("kick-participant", { targetSocketId: socketId });
+          socketRef.current?.emit("host-kick-peer", { targetSocketId: socketId });
         }}
         onMuteAll={() => {
-          socketRef.current?.emit("mute-all");
+          socketRef.current?.emit("host-mute-all");
         }}
       />
 

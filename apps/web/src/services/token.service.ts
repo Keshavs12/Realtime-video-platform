@@ -18,17 +18,28 @@ const getBaseUrl = () => {
     return url;
 };
 
+/**
+ * Gets a new access token. The refresh token travels ONLY as the httpOnly cookie.
+ *
+ * Migration: older versions kept the refresh token in localStorage. If one is still there it
+ * is sent once in the body (which also makes the server set the cookie) and then deleted.
+ */
 export const refreshAccessToken = async () => {
-    const refreshToken = typeof window !== "undefined" ? localStorage.getItem("refreshToken") : null;
+    let legacyRefreshToken: string | null = null;
+    if (typeof window !== "undefined") {
+        legacyRefreshToken = localStorage.getItem("refreshToken");
+        localStorage.removeItem("refreshToken");
+    }
 
     const response = await axios.post(
         `${getBaseUrl()}/auth/refresh`,
-        refreshToken ? { refreshToken } : {},
+        legacyRefreshToken ? { refreshToken: legacyRefreshToken } : {},
         {
             withCredentials: true,
             headers: {
                 "ngrok-skip-browser-warning": "true",
                 "X-Requested-With": "XMLHttpRequest",
+                "X-Auth-Mode": "cookie",
             },
         }
     );

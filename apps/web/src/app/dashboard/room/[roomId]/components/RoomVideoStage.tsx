@@ -33,12 +33,14 @@ interface VideoFeedProps {
   muted?: boolean;
   className?: string;
   isBlurred?: boolean;
+  /** Hide visually but keep the element mounted so audio keeps playing. */
+  hidden?: boolean;
 }
 
 /**
  * A helper component to assign a MediaStream to an HTML5 video tag.
  */
-export const VideoFeed = React.memo(({ stream, muted = false, className, isBlurred = false }: Readonly<VideoFeedProps>) => {
+export const VideoFeed = React.memo(({ stream, muted = false, className, isBlurred = false, hidden = false }: Readonly<VideoFeedProps>) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isAudioBlocked, setIsAudioBlocked] = useState(false);
   const [effectiveMuted, setEffectiveMuted] = useState(muted);
@@ -102,7 +104,7 @@ export const VideoFeed = React.memo(({ stream, muted = false, className, isBlurr
   };
 
   return (
-    <div style={{ position: "relative", width: "100%", height: "100%" }}>
+    <div style={hidden ? { display: "none" } : { position: "relative", width: "100%", height: "100%" }}>
       <video
         ref={videoRef}
         autoPlay
@@ -408,18 +410,20 @@ export function RoomVideoStage({
           </div>
         )}
 
-        {isPeerVideoOff ? (
+        {isPeerVideoOff && (
           <div className={`${styles.avatarFallback} ${isSpeaking ? styles.speakingPulse : ""}`}>
             <div className={styles.avatarInitial}>{(displayName || "P")[0].toUpperCase()}</div>
             <span className={styles.avatarName}>{displayName}</span>
           </div>
-        ) : (
-          <VideoFeed
-            stream={peer.stream}
-            muted={false}
-            className={`${styles.video} ${isPresenting ? styles.presentation : ""}`}
-          />
         )}
+        {/* Always mounted: the <video> element also plays the peer's AUDIO, so it must stay
+            in the DOM (just hidden) when their camera is off. */}
+        <VideoFeed
+          stream={peer.stream}
+          muted={false}
+          hidden={isPeerVideoOff}
+          className={`${styles.video} ${isPresenting ? styles.presentation : ""}`}
+        />
 
         <div className={styles.peerName}>
           <span>{displayName}</span>

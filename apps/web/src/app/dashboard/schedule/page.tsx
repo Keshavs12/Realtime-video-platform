@@ -34,6 +34,17 @@ import {
 
 const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$/;
 
+// RFC 5545 text escaping: without it a ";" "," or newline in the title breaks the .ics file.
+const escapeIcsText = (value: string): string =>
+  value
+    .replace(/\\/g, "\\\\")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,")
+    .replace(/\r?\n/g, "\\n");
+
+const serverErrorMessage = (err: unknown, fallback: string): string =>
+  (err as { response?: { data?: { message?: string } } })?.response?.data?.message || fallback;
+
 export default function SchedulePage() {
   const router = useRouter();
   const [meetings, setMeetings] = useState<ScheduledMeetingItem[] | null>(null);
@@ -178,7 +189,7 @@ export default function SchedulePage() {
       setFeedback({ type: "success", text: "Scheduled meeting cancelled." });
     } catch (err) {
       console.error("Failed to delete meeting:", err);
-      alert("Failed to cancel meeting.");
+      setFeedback({ type: "error", text: serverErrorMessage(err, "Failed to cancel meeting.") });
     }
   };
 
@@ -193,7 +204,8 @@ export default function SchedulePage() {
       });
     } catch (err) {
       console.error("Failed to send reminders:", err);
-      alert("Failed to send reminders.");
+      // e.g. "This meeting has no invitees" or the rate-limit message from the server
+      setFeedback({ type: "error", text: serverErrorMessage(err, "Failed to send reminders.") });
     } finally {
       setRemindingId(null);
     }
@@ -240,9 +252,9 @@ export default function SchedulePage() {
       `DTSTAMP:${formatIcsDate(new Date())}`,
       `DTSTART:${formatIcsDate(startDate)}`,
       `DTEND:${formatIcsDate(endDate)}`,
-      `SUMMARY:${m.title}`,
-      `DESCRIPTION:${(m.description || "SuperCall Meeting").replace(/\n/g, "\\n")} Join call: ${meetingUrl}`,
-      `LOCATION:${meetingUrl}`,
+      `SUMMARY:${escapeIcsText(m.title)}`,
+      `DESCRIPTION:${escapeIcsText(`${m.description || "SuperCall Meeting"}\nJoin call: ${meetingUrl}`)}`,
+      `LOCATION:${escapeIcsText(meetingUrl)}`,
       "STATUS:CONFIRMED",
       "END:VEVENT",
       "END:VCALENDAR",

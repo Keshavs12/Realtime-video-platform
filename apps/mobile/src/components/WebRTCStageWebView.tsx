@@ -1,8 +1,20 @@
-import React, { useRef, useEffect, useImperativeHandle, forwardRef, useState, useCallback } from "react";
+import React, { useRef, useEffect, useImperativeHandle, forwardRef, useState, useCallback, useMemo } from "react";
 import { View, StyleSheet, ActivityIndicator, Text } from "react-native";
 import { WebView } from "react-native-webview";
 import { User } from "../types";
 import { Colors } from "../theme/colors";
+
+const escapeHtml = (value: string): string =>
+  value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+// JSON string literal safe to embed inside an inline <script> block.
+const toInlineJsString = (value: string): string =>
+  JSON.stringify(value).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
 export interface WebRTCStageWebViewRef {
   sendSignalingEvent: (event: any) => void;
@@ -57,8 +69,17 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
     const webViewReadyRef = useRef(false);
 
     const safeRoomCode = (roomCode || "").trim().toLowerCase();
-    const userName = (user?.name || "Mobile User").replace(/'/g, "\\'");
+    const rawUserName = user?.name || "Mobile User";
     const initialLetter = ((user?.name || "M")[0] || "M").toUpperCase();
+    // HTML-escaped for markup, JSON-encoded (with "<" escaped) for inline <script> code.
+    const htmlUserName = escapeHtml(rawUserName);
+    const htmlInitialLetter = escapeHtml(initialLetter);
+    const jsUserName = toInlineJsString(rawUserName);
+    const jsInitialLetter = toInlineJsString(initialLetter);
+
+    // Initial mute state is baked into the page ONCE. Later changes go through TOGGLE_* messages;
+    // putting live props into the HTML would reload the WebView (and drop the call) on every toggle.
+    const initialMuteRef = useRef({ isVideoMuted, isAudioMuted });
 
     // Safety timeout: ensure "Connecting HD Call…" never hangs forever
     useEffect(() => {
@@ -183,7 +204,7 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
     };
 
     // ─── Embedded WKWebView HTML/JS ────────────────────────────────────────────
-    const htmlContent = `<!DOCTYPE html>
+    const htmlContent = useMemo(() => `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
@@ -208,10 +229,10 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
     <div id="card-local" class="video-card">
       <video id="localVideo" autoplay playsinline webkit-playsinline muted class="mirrored"></video>
       <div id="avatar-local" class="avatar-placeholder">
-        <div class="avatar-circle">${initialLetter}</div>
+        <div class="avatar-circle">${htmlInitialLetter}</div>
         <div class="cam-off-label">Camera Off</div>
       </div>
-      <div class="name-badge"><div class="dot"></div><span>${userName} (You)</span></div>
+      <div class="name-badge"><div class="dot"></div><span>${htmlUserName} (You)</span></div>
     </div>
   </div>
 
@@ -231,8 +252,8 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
     ];
 
     var facingMode = "user";
-    var isVideoMuted = ${Boolean(isVideoMuted)};
-    var isAudioMuted = ${Boolean(isAudioMuted)};
+    var isVideoMuted = ${Boolean(initialMuteRef.current.isVideoMuted)};
+    var isAudioMuted = ${Boolean(initialMuteRef.current.isAudioMuted)};
     var cameraVideoTrack = null;
     var isScreenSharing = false;
 
@@ -421,7 +442,7 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
         if (acquired && acquired.getAudioTracks().length > 0) {
           micTrack = acquired.getAudioTracks()[0];
         }
-        localStream = createFallbackCanvasStream("${initialLetter}", "${userName}", micTrack);
+        localStream = createFallbackCanvasStream(${jsInitialLetter}, ${jsUserName}, micTrack);
       }
 
       var lv = document.getElementById("localVideo");
@@ -464,7 +485,8 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
       if (peerConnections[peerSocketId]) return peerConnections[peerSocketId];
       var pc = new RTCPeerConnection({ iceServers: iceServers });
       peerConnections[peerSocketId] = pc;
-      iceQueues[peerSocketId] = [];
+      // Keep candidates that arrived before this PC existed (offer was queued); flushIceQueue applies them.
+      if (!iceQueues[peerSocketId]) iceQueues[peerSocketId] = [];
 
       if (localStream) {
         localStream.getTracks().forEach(function(t) {
@@ -554,11 +576,24 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
         avatar.id = "avatar-" + peerSocketId;
         avatar.className = "avatar-placeholder";
         var letter = (peerName || "P")[0].toUpperCase();
-        avatar.innerHTML = '<div class="avatar-circle">' + letter + '</div><div class="cam-off-label">Camera Off</div>';
+        // Built with textContent: peer names are attacker-controlled (guests pick any name).
+        var avatarCircle = document.createElement("div");
+        avatarCircle.className = "avatar-circle";
+        avatarCircle.textContent = letter;
+        var camOffLabel = document.createElement("div");
+        camOffLabel.className = "cam-off-label";
+        camOffLabel.textContent = "Camera Off";
+        avatar.appendChild(avatarCircle);
+        avatar.appendChild(camOffLabel);
 
         var badge = document.createElement("div");
         badge.className = "name-badge";
-        badge.innerHTML = '<div class="dot"></div><span>' + (peerName || "Participant") + '</span>';
+        var badgeDot = document.createElement("div");
+        badgeDot.className = "dot";
+        var badgeName = document.createElement("span");
+        badgeName.textContent = peerName || "Participant";
+        badge.appendChild(badgeDot);
+        badge.appendChild(badgeName);
 
         card.appendChild(video);
         card.appendChild(avatar);
@@ -670,6 +705,9 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
           if (msg.iceServers && Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
             iceServers = msg.iceServers;
           }
+          // Already connecting/connected to this peer (e.g. queued INITIATE_PEER plus the
+          // onLocalStreamReady re-send): a second offer would only cause a collision.
+          if (peerConnections[msg.peerSocketId]) break;
           var pc = getOrCreatePC(msg.peerSocketId, msg.peerName);
           try {
             var offer = await pc.createOffer();
@@ -682,6 +720,16 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
         case "HANDLE_OFFER": {
           if (msg.iceServers && Array.isArray(msg.iceServers) && msg.iceServers.length > 0) {
             iceServers = msg.iceServers;
+          }
+          var existingPc = peerConnections[msg.from];
+          if (existingPc && existingPc.signalingState !== "stable") {
+            // Offer collision: the peer with the higher socket id ("polite") rolls back and
+            // answers; the other ignores the incoming offer. Same rule as the web client.
+            var isPolite = String(msg.selfId || "") > String(msg.from || "");
+            if (!isPolite) break;
+            try {
+              await existingPc.setLocalDescription({ type: "rollback" });
+            } catch(e) { console.warn("rollback err:", e); }
           }
           var pc = getOrCreatePC(msg.from, msg.name);
           try {
@@ -697,7 +745,8 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
 
         case "HANDLE_ANSWER": {
           var pc = peerConnections[msg.from];
-          if (pc) {
+          // Only apply when we actually have a pending offer (a rolled-back offer's answer is ignored).
+          if (pc && pc.signalingState === "have-local-offer") {
             try {
               await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
               await flushIceQueue(msg.from);
@@ -709,7 +758,12 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
         case "HANDLE_ICE_CANDIDATE": {
           if (!msg.candidate) break;
           var pc = peerConnections[msg.from];
-          if (!pc) break;
+          if (!pc) {
+            // Offer still queued (camera not ready yet): hold the candidate instead of dropping it.
+            if (!iceQueues[msg.from]) iceQueues[msg.from] = [];
+            try { iceQueues[msg.from].push(new RTCIceCandidate(msg.candidate)); } catch(e) {}
+            break;
+          }
           try {
             var cand = new RTCIceCandidate(msg.candidate);
             if (pc.remoteDescription && pc.remoteDescription.type) {
@@ -892,7 +946,7 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
     initLocalStream();
   </script>
 </body>
-</html>`;
+</html>`, [htmlUserName, htmlInitialLetter, jsUserName, jsInitialLetter]);
 
     const RNWebView = WebView as any;
 
@@ -920,6 +974,10 @@ export const WebRTCStageWebView = forwardRef<WebRTCStageWebViewRef, WebRTCStageW
           allowUniversalAccessFromFileURLs={true}
           mixedContentMode="always"
           onMessage={handleMessage}
+          onLoadStart={() => {
+            // A (re)load wipes the page's JS; queue messages until it posts READY again.
+            webViewReadyRef.current = false;
+          }}
           style={styles.webview}
           scrollEnabled={false}
           bounces={false}

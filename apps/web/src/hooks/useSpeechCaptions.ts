@@ -65,20 +65,31 @@ export function useSpeechCaptions(userName: string, isAudioMuted: boolean) {
       };
 
       recognition.onerror = (event: any) => {
-        if (event.error !== "no-speech") {
-          console.warn("[SpeechRecognition] Error:", event.error);
+        if (event.error === "no-speech" || event.error === "aborted") return;
+        console.warn("[SpeechRecognition] Error:", event.error);
+        // Permission/device errors will never recover by restarting: turn captions off.
+        if (["not-allowed", "service-not-allowed", "audio-capture"].includes(event.error)) {
+          recognition.shouldRun = false;
+          setIsCaptionsEnabled(false);
+          return;
         }
+        recognition.hadError = true;
       };
 
       recognition.onend = () => {
-        // Auto-restart if still enabled and not muted
-        if (recognitionRef.current?.shouldRun) {
+        // Auto-restart if still enabled and not muted. Back off after errors (e.g. offline)
+        // so a failing service doesn't spin in a tight error -> end -> start loop.
+        if (!recognition.shouldRun) return;
+        const delay = recognition.hadError ? 3000 : 0;
+        recognition.hadError = false;
+        setTimeout(() => {
+          if (!recognition.shouldRun) return;
           try {
             recognition.start();
           } catch {
             // Already started or busy
           }
-        }
+        }, delay);
       };
 
       recognitionRef.current = recognition;
