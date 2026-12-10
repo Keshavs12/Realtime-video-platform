@@ -239,6 +239,11 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
       touch-action: none;
       overflow: hidden;
     }
+    #board {
+      position: absolute;
+      background: #0b1120;
+      outline: 1px solid rgba(255, 255, 255, 0.08);
+    }
     canvas {
       position: absolute;
       top: 0;
@@ -371,8 +376,11 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
 
   <!-- Interactive Canvas Container -->
   <div class="canvas-container" id="container">
-    <canvas id="mainCanvas"></canvas>
-    <canvas id="previewCanvas"></canvas>
+    <!-- Fixed 16:9 board, letterboxed: same shape on every device so shapes never stretch -->
+    <div id="board">
+      <canvas id="mainCanvas"></canvas>
+      <canvas id="previewCanvas"></canvas>
+    </div>
   </div>
 
   <!-- Bottom Toolbar -->
@@ -400,6 +408,10 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
   <script>
     (function() {
       var container = document.getElementById("container");
+      // All drawing math is relative to the 16:9 board (not the whole container), which matches
+      // the web client's board, so normalized 0..1 coordinates mean the same thing everywhere.
+      var board = document.getElementById("board");
+      var BOARD_ASPECT = 16 / 9;
       var mainCanvas = document.getElementById("mainCanvas");
       var previewCanvas = document.getElementById("previewCanvas");
       var mainCtx = mainCanvas.getContext("2d");
@@ -420,11 +432,20 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
       }
 
       function resizeCanvases() {
-        var rect = container.getBoundingClientRect();
+        // Largest 16:9 box that fits the available space, centered.
+        var avail = container.getBoundingClientRect();
+        if (avail.width === 0 || avail.height === 0) return;
+        var w = avail.width;
+        var h = w / BOARD_ASPECT;
+        if (h > avail.height) {
+          h = avail.height;
+          w = h * BOARD_ASPECT;
+        }
+        board.style.width = w + "px";
+        board.style.height = h + "px";
+        board.style.left = ((avail.width - w) / 2) + "px";
+        board.style.top = ((avail.height - h) / 2) + "px";
         var dpr = window.devicePixelRatio || 1;
-        var w = rect.width;
-        var h = rect.height;
-        if (w === 0 || h === 0) return;
 
         mainCanvas.width = w * dpr;
         mainCanvas.height = h * dpr;
@@ -445,7 +466,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
       setTimeout(resizeCanvases, 50);
 
       function redrawAll() {
-        var rect = container.getBoundingClientRect();
+        var rect = board.getBoundingClientRect();
         var w = rect.width;
         var h = rect.height;
         if (w === 0 || h === 0) return;
@@ -500,7 +521,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
       }
 
       function renderStep(prev, curr, tool, color, size) {
-        var rect = container.getBoundingClientRect();
+        var rect = board.getBoundingClientRect();
         var w = rect.width;
         var h = rect.height;
         var scaledSize = Math.max(1.5, size * Math.max(0.65, w / 1200));
@@ -529,7 +550,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
         e.preventDefault();
         try { previewCanvas.setPointerCapture(e.pointerId); } catch(err) {}
 
-        var rect = container.getBoundingClientRect();
+        var rect = board.getBoundingClientRect();
         var w = rect.width;
         var h = rect.height;
         if (w === 0 || h === 0) return;
@@ -563,7 +584,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
         if (!isDrawing || !prevPoint) return;
         e.preventDefault();
 
-        var rect = container.getBoundingClientRect();
+        var rect = board.getBoundingClientRect();
         var w = rect.width;
         var h = rect.height;
         if (w === 0 || h === 0) return;
@@ -667,7 +688,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
 
       document.getElementById("clearBtn").addEventListener("click", function() {
         elements = [];
-        var rect = container.getBoundingClientRect();
+        var rect = board.getBoundingClientRect();
         mainCtx.clearRect(0, 0, rect.width, rect.height);
         sendToRN({ type: "CLEAR" });
       });
@@ -693,7 +714,7 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
             break;
           case "REMOTE_CLEAR":
             elements = [];
-            var rect = container.getBoundingClientRect();
+            var rect = board.getBoundingClientRect();
             mainCtx.clearRect(0, 0, rect.width, rect.height);
             break;
           case "REMOTE_HISTORY":
