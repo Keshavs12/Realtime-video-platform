@@ -10,8 +10,8 @@ import { io, Socket } from "socket.io-client";
 // TURN server appears to be broken"), so TURN credentials are now fetched
 // from a dedicated Metered.ca account per-user at connect time instead of
 // hardcoded — see fetchIceServers below. Sign up free at
-// https://dashboard.metered.ca, create an app, and set
-// NEXT_PUBLIC_METERED_DOMAIN / NEXT_PUBLIC_METERED_API_KEY.
+// https://dashboard.metered.ca, create an app, and set METERED_DOMAIN /
+// METERED_API_KEY on the SERVER (apps/server/.env). The browser asks the API.
 const FALLBACK_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
@@ -34,24 +34,26 @@ const fetchIceServers = async (): Promise<RTCIceServer[]> => {
     });
   }
 
-  const domain = process.env.NEXT_PUBLIC_METERED_DOMAIN;
-  const apiKey = process.env.NEXT_PUBLIC_METERED_API_KEY;
-
-  if (domain && apiKey) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2500);
-      const res = await fetch(`https://${domain}/api/v1/turn/credentials?apiKey=${apiKey}`, {
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        const turnServers: RTCIceServer[] = await res.json();
-        return [...FALLBACK_ICE_SERVERS, ...directServers, ...turnServers];
+  // TURN credentials come from our own server, which holds the Metered API key.
+  // (The key used to be a NEXT_PUBLIC_* variable, i.e. shipped to every browser.)
+  try {
+    const apiBase = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api/v1";
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(`${apiBase}/rooms/ice-servers`, {
+      signal: controller.signal,
+      headers: { "ngrok-skip-browser-warning": "true" },
+    });
+    clearTimeout(timeoutId);
+    if (res.ok) {
+      const body = await res.json();
+      const servers: RTCIceServer[] = body?.data?.iceServers;
+      if (Array.isArray(servers) && servers.length > 0) {
+        return [...servers, ...directServers];
       }
-    } catch (err) {
-      console.warn("[WebRTC] Could not fetch Metered TURN credentials, continuing with configured servers:", err);
     }
+  } catch (err) {
+    console.warn("[WebRTC] Could not fetch ICE servers from API, continuing with STUN only:", err);
   }
 
   return [...FALLBACK_ICE_SERVERS, ...directServers];
@@ -165,38 +167,6 @@ const playChatChime = () => {
   }
 };
 
-// Playful pop sound when a reaction arrives
-const playReactionPop = () => {
-  try {
-    const AudioCtx =
-      typeof window !== "undefined"
-        ? window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-        : null;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(440, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.1);
-
-    gain.gain.setValueAtTime(0.04, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.15);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.15);
-
-    setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 250);
-  } catch {
-    // ignore
-  }
-};
-
 const removePeerFromList = (list: PresenceUser[], socketId: string, userId?: string) =>
   list.filter((p) => p.socketId !== socketId && (!userId || p.userId !== userId));
 
@@ -290,7 +260,8 @@ const updateScreenSharingPeers = (
 export const useRoom = (
   roomId: string,
   user: { id: string; name: string; email?: string } | null,
-  guestName?: string
+  guestName?: string,
+  isJoined: boolean = true
 ) => {
   const [guestId] = useState(() => {
     const getSecureRandomId = () => {
@@ -316,6 +287,9 @@ export const useRoom = (
   const [presenceList, setPresenceList] = useState<PresenceUser[]>([]);
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [isVideoMuted, setIsVideoMuted] = useState(false);
+  useEffect(() => {
+    isVideoMutedRef.current = isVideoMuted;
+  }, [isVideoMuted]);
   const [peerMediaStatus, setPeerMediaStatus] = useState<{ [socketId: string]: PeerMediaState }>({});
   const [videoDevices, setVideoDevices] = useState<MediaDeviceOption[]>([]);
   const [audioDevices, setAudioDevices] = useState<MediaDeviceOption[]>([]);
@@ -379,6 +353,47 @@ export const useRoom = (
   const iceRestartTimeoutRef = useRef<{ [socketId: string]: ReturnType<typeof setTimeout> }>({});
   const peerDetailsRef = useRef<{ [socketId: string]: { userId?: string; name?: string; isHost?: boolean } }>({});
   const isAudioMutedRef = useRef(false);
+  // One timer for the host notification banner, so an older auto-hide can't clear a newer message.
+  const hostNotificationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Mixes shared-screen audio with the mic while presenting (see startScreenShare).
+  const screenAudioMixRef = useRef<{
+    context: AudioContext;
+    destination: MediaStreamAudioDestinationNode;
+    micSource: MediaStreamAudioSourceNode | null;
+    screenAudioTracks: MediaStreamTrack[];
+  } | null>(null);
+
+  const showHostNotification = (message: string, autoHideMs?: number) => {
+    if (hostNotificationTimerRef.current) clearTimeout(hostNotificationTimerRef.current);
+    hostNotificationTimerRef.current = null;
+    setHostNotification(message);
+    if (autoHideMs) {
+      hostNotificationTimerRef.current = setTimeout(() => setHostNotification(null), autoHideMs);
+    }
+  };
+
+  // Stops mixing screen audio into the outgoing audio. With restoreMic, peers get the plain mic again.
+  const teardownScreenAudioMix = (restoreMic: boolean) => {
+    const mix = screenAudioMixRef.current;
+    if (!mix) return;
+    screenAudioMixRef.current = null;
+    mix.screenAudioTracks.forEach((t) => t.stop());
+    if (restoreMic) {
+      const micTrack = localStreamRef.current?.getAudioTracks()[0];
+      if (micTrack) {
+        Object.values(peerConnectionsRef.current).forEach((pc) => {
+          const sender = pc.getSenders().find((s) => s.track?.kind === "audio");
+          void sender?.replaceTrack(micTrack);
+        });
+      }
+    }
+    void mix.context.close().catch(() => {});
+  };
+  // Mirrors isVideoMuted for socket handlers registered once inside the main effect.
+  const isVideoMutedRef = useRef(false);
+  // Read by the screen track's onended handler, which captures a stale render.
+  const isScreenSharingRef = useRef(false);
+  const wasVideoMutedBeforeLowBandwidthRef = useRef(false);
   const audioAnalysersRef = useRef<{
     [key: string]: {
       context: AudioContext;
@@ -489,6 +504,10 @@ export const useRoom = (
 
     // 1. Fetch Local Stream with fallback if camera is locked or mediaDevices is unavailable (e.g. insecure HTTP)
     const acquireUserMedia = async (): Promise<MediaStream> => {
+      if (localStreamRef.current && localStreamRef.current.getTracks().some((t) => t.readyState === "live")) {
+        return localStreamRef.current;
+      }
+
       if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
         console.warn("navigator.mediaDevices.getUserMedia is unavailable (insecure HTTP context or unsupported). Using canvas fallback.");
         return createFallbackCanvasStream(effectiveName || "Guest", "(Camera disabled by browser on HTTP)");
@@ -547,6 +566,10 @@ export const useRoom = (
       );
     };
 
+    const handleDeviceChange = () => {
+      void refreshDeviceList();
+    };
+
     Promise.all([acquireUserMedia(), fetchIceServers()])
       .then(([stream, iceServers]) => {
         if (isCancelled) {
@@ -564,9 +587,12 @@ export const useRoom = (
         setSelectedAudioDeviceId(stream.getAudioTracks()[0]?.getSettings().deviceId || "");
         void refreshDeviceList();
         if (typeof navigator !== "undefined" && navigator.mediaDevices?.addEventListener) {
-          navigator.mediaDevices.addEventListener("devicechange", () => {
-            void refreshDeviceList();
-          });
+          navigator.mediaDevices.addEventListener("devicechange", handleDeviceChange);
+        }
+
+        // If user is in the Green Room lobby, do not connect to socket or join room yet (BUG-005)
+        if (!isJoined) {
+          return;
         }
 
         // 2. Connect to Socket Server
@@ -598,12 +624,29 @@ export const useRoom = (
 
         // Join room once connected
         socket.on("connect", () => {
+          // On (re)connect we have a new socket id and the server already sent user-left for the
+          // old one, so every existing peer connection is dead on the other side. Rebuild them all.
+          Object.keys(peerConnectionsRef.current).forEach((peerSocketId) => {
+            closePeerConnection(peerSocketId);
+          });
+          iceCandidatesQueueRef.current = {};
+
           socket.emit("join-room", {
             roomId,
             name: effectiveName,
-            isVideoMuted: isVideoMuted,
+            isVideoMuted: isVideoMutedRef.current,
             isAudioMuted: isAudioMutedRef.current,
           });
+        });
+
+        socket.on("meeting-ended", ({ message }: { message: string }) => {
+          setKickedFromRoom(true);
+          showHostNotification(message || "The meeting was ended by the host.");
+          if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach((t) => t.stop());
+          }
+          cameraTrackRef.current?.stop();
+          socket.disconnect();
         });
 
         socket.on("connect_error", (err) => {
@@ -645,16 +688,16 @@ export const useRoom = (
           setIsAudioMuted(true);
           isAudioMutedRef.current = true;
           setSpeakingMap((prev) => ({ ...prev, local: false }));
-          setHostNotification(message || "You were muted by the meeting host");
-          setTimeout(() => setHostNotification(null), 5000);
+          showHostNotification(message || "You were muted by the meeting host", 5000);
         });
 
         socket.on("kicked-by-host", ({ message }: { message: string }) => {
           setKickedFromRoom(true);
-          setHostNotification(message || "You were removed from the meeting by the host");
+          showHostNotification(message || "You were removed from the meeting by the host");
           if (localStreamRef.current) {
             localStreamRef.current.getTracks().forEach((t) => t.stop());
           }
+          cameraTrackRef.current?.stop();
           socket.disconnect();
         });
 
@@ -666,7 +709,6 @@ export const useRoom = (
         );
 
         socket.on("reaction-received", (reaction: FloatingReaction) => {
-          playReactionPop();
           setReactions((prev) => [...prev, reaction]);
           scheduleReactionRemoval(reaction.id);
         });
@@ -706,13 +748,18 @@ export const useRoom = (
         socket.on("admitted-by-host", () => {
           setIsWaitingForAdmission(false);
           setWaitingRoomPendingMessage(null);
-          socket.emit("join-room", { roomId, name: effectiveName });
+          socket.emit("join-room", {
+            roomId,
+            name: effectiveName,
+            isVideoMuted: isVideoMutedRef.current,
+            isAudioMuted: isAudioMutedRef.current,
+          });
         });
 
         socket.on("denied-by-host", ({ message }: { message: string }) => {
           setIsWaitingForAdmission(false);
           setKickedFromRoom(true);
-          setHostNotification(message || "Your request to join was declined by the host.");
+          showHostNotification(message || "Your request to join was declined by the host.");
         });
 
         socket.on(
@@ -729,8 +776,7 @@ export const useRoom = (
 
         socket.on("waiting-guest-knock", (guest: WaitingGuest) => {
           setWaitingGuestsQueue((prev) => [...prev.filter((g) => g.socketId !== guest.socketId), guest]);
-          setHostNotification(`🔔 ${guest.name || "A guest"} is waiting to enter the room`);
-          setTimeout(() => setHostNotification(null), 6000);
+          showHostNotification(`🔔 ${guest.name || "A guest"} is waiting to enter the room`, 6000);
         });
 
         // Real-Time Multiplayer Polls Listeners
@@ -781,7 +827,7 @@ export const useRoom = (
           // The newly joined user initiates the peer connection with all existing peers
           await Promise.all(
             filteredUsers.map((existingUser) =>
-              initiateCall(existingUser.socketId, existingUser.userId, existingUser.name, stream)
+              initiateCall(existingUser.socketId, existingUser.userId, existingUser.name, localStreamRef.current ?? stream)
             )
           );
         });
@@ -871,6 +917,7 @@ export const useRoom = (
             }
             if (from) {
               peerDetailsRef.current[from] = {
+                ...peerDetailsRef.current[from],
                 userId: offerUserId || peerDetailsRef.current[from]?.userId,
                 name: offerName || peerDetailsRef.current[from]?.name,
               };
@@ -879,21 +926,35 @@ export const useRoom = (
               setPeers((prev) => updatePeerDetails(prev, from, offerUserId, offerName));
               setPresenceList((prev) => updatePresenceOnSignaling(prev, from, offerUserId, offerName));
             }
-            const peerConnection = createPeerConnection(from, stream, offerUserId, offerName);
-            await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+            try {
+              // Offer collision ("glare"): both sides sent offers at once. The polite peer
+              // (higher socket id) rolls back and answers; the impolite one ignores the offer.
+              const existingPc = peerConnectionsRef.current[from];
+              if (existingPc && existingPc.signalingState !== "stable") {
+                const isPolite = (socket.id ?? "") > from;
+                if (!isPolite) return;
+                await existingPc.setLocalDescription({ type: "rollback" });
+                peerRolesRef.current[from] = "answerer";
+              }
 
-            const answer = await peerConnection.createAnswer();
-            await peerConnection.setLocalDescription(answer);
+              const peerConnection = createPeerConnection(from, localStreamRef.current ?? stream, offerUserId, offerName);
+              await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
 
-            // Apply queued candidates after setting answer local description
-            await processQueuedCandidates(from);
+              const answer = await peerConnection.createAnswer();
+              await peerConnection.setLocalDescription(answer);
 
-            socket.emit("answer", {
-              to: from,
-              answer,
-              userId: effectiveUserId,
-              name: effectiveName,
-            });
+              // Apply queued candidates after setting answer local description
+              await processQueuedCandidates(from);
+
+              socket.emit("answer", {
+                to: from,
+                answer,
+                userId: effectiveUserId,
+                name: effectiveName,
+              });
+            } catch (err) {
+              console.error(`[WebRTC] Failed to handle offer from ${from}:`, err);
+            }
           }
         );
 
@@ -911,12 +972,18 @@ export const useRoom = (
             name?: string;
           }) => {
             const peerConnection = peerConnectionsRef.current[from];
-            if (peerConnection) {
-              await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
-              await processQueuedCandidates(from);
+            if (peerConnection && peerConnection.signalingState === "have-local-offer") {
+              try {
+                await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+                await processQueuedCandidates(from);
+              } catch (err) {
+                console.error(`[WebRTC] Failed to apply answer from ${from}:`, err);
+                return;
+              }
 
               if (from) {
                 peerDetailsRef.current[from] = {
+                ...peerDetailsRef.current[from],
                   userId: ansUserId || peerDetailsRef.current[from]?.userId,
                   name: ansName || peerDetailsRef.current[from]?.name,
                 };
@@ -970,14 +1037,18 @@ export const useRoom = (
     return () => {
       isCancelled = true;
       if (typeof navigator !== "undefined" && navigator.mediaDevices?.removeEventListener) {
-        navigator.mediaDevices.removeEventListener("devicechange", refreshDeviceList);
+        navigator.mediaDevices.removeEventListener("devicechange", handleDeviceChange);
       }
 
-      if (acquiredStream) {
-        acquiredStream.getTracks().forEach((track) => track.stop());
-      }
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach((track) => track.stop());
+      if (isJoined) {
+        if (acquiredStream) {
+          acquiredStream.getTracks().forEach((track) => track.stop());
+        }
+        if (localStreamRef.current) {
+          localStreamRef.current.getTracks().forEach((track) => track.stop());
+        }
+        cameraTrackRef.current?.stop();
+        teardownScreenAudioMix(false);
       }
 
       Object.keys(peerConnectionsRef.current).forEach((socketId) => {
@@ -1000,7 +1071,19 @@ export const useRoom = (
         detachAudioAnalyser(key);
       });
     };
-  }, [roomId, user]);
+  }, [roomId, user, isJoined]);
+
+  // Unmount-only: always release camera/mic, including when the user leaves from the
+  // Green Room lobby (the main effect keeps the stream across the lobby -> join transition).
+  useEffect(() => {
+    return () => {
+      localStreamRef.current?.getTracks().forEach((track) => track.stop());
+      cameraTrackRef.current?.stop();
+      teardownScreenAudioMix(false);
+      if (hostNotificationTimerRef.current) clearTimeout(hostNotificationTimerRef.current);
+      localStreamRef.current = null;
+    };
+  }, []);
 
   // Hook audio analyser to localStream
   useEffect(() => {
@@ -1210,6 +1293,7 @@ export const useRoom = (
   ): RTCPeerConnection => {
     if (peerUserId || peerName) {
       peerDetailsRef.current[peerSocketId] = {
+        ...peerDetailsRef.current[peerSocketId],
         userId: peerUserId || peerDetailsRef.current[peerSocketId]?.userId,
         name: peerName || peerDetailsRef.current[peerSocketId]?.name,
       };
@@ -1227,6 +1311,12 @@ export const useRoom = (
     stream.getTracks().forEach((track) => {
       peerConnection.addTrack(track, stream);
     });
+    const activeMix = screenAudioMixRef.current;
+    if (activeMix) {
+      const mixedTrack = activeMix.destination.stream.getAudioTracks()[0];
+      const audioSender = peerConnection.getSenders().find((s) => s.track?.kind === "audio");
+      if (mixedTrack && audioSender) void audioSender.replaceTrack(mixedTrack);
+    }
 
     // Add connection state logging
     peerConnection.onconnectionstatechange = () => {
@@ -1297,6 +1387,8 @@ export const useRoom = (
             userId: effectiveUserId,
             name: effectiveName,
             stream: remoteStream,
+            // From room-users/user-joined, so newcomers see the Host badge on the host's tile.
+            isHost: details?.isHost,
           },
         ];
       });
@@ -1393,15 +1485,28 @@ export const useRoom = (
       localStreamRef.current?.removeTrack(track);
     });
 
-    newTrack.enabled = kind === "video" ? !isVideoMuted : !isAudioMuted;
+    newTrack.enabled = kind === "video" ? !isVideoMutedRef.current : !isAudioMutedRef.current;
     localStreamRef.current.addTrack(newTrack);
 
-    Object.values(peerConnectionsRef.current).forEach((peerConnection) => {
-      const sender = peerConnection
-        .getSenders()
-        .find((s) => s.track?.kind === newTrack.kind);
-      void sender?.replaceTrack(newTrack);
-    });
+    // While presenting with screen audio, peers receive the MIX: rewire the mic input instead.
+    const mix = kind === "audio" ? screenAudioMixRef.current : null;
+    if (mix) {
+      mix.micSource?.disconnect();
+      mix.micSource = mix.context.createMediaStreamSource(new MediaStream([newTrack]));
+      mix.micSource.connect(mix.destination);
+    } else {
+      Object.values(peerConnectionsRef.current).forEach((peerConnection) => {
+        const sender = peerConnection
+          .getSenders()
+          .find((s) => s.track?.kind === newTrack.kind);
+        void sender?.replaceTrack(newTrack);
+      });
+    }
+
+    // New stream object so the local preview and the speaking-detector re-attach to the new track.
+    const refreshedStream = new MediaStream(localStreamRef.current.getTracks());
+    localStreamRef.current = refreshedStream;
+    setLocalStream(refreshedStream);
 
     if (kind === "video") {
       setSelectedVideoDeviceId(deviceId);
@@ -1418,7 +1523,7 @@ export const useRoom = (
   // The original camera track is kept (not stopped) so stopScreenShare can
   // restore it without another getUserMedia prompt.
   const startScreenShare = async () => {
-    if (isScreenSharing) return;
+    if (isScreenSharingRef.current) return;
 
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getDisplayMedia) {
       console.warn("getDisplayMedia is not supported in this browser environment.");
@@ -1427,20 +1532,30 @@ export const useRoom = (
     }
 
     try {
+      const isSafari =
+        typeof navigator !== "undefined" &&
+        /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+
       let screenStream: MediaStream;
-      try {
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: { cursor: "always" } as any,
-          audio: true,
-        });
-      } catch (audioErr: any) {
-        // Fallback without audio: Safari (iOS/macOS) and mobile browsers reject audio: true with NotSupportedError
-        if (audioErr?.name === "NotAllowedError") {
-          return;
-        }
+      if (isSafari) {
+        // Safari (iOS & macOS) rejects display audio constraints with NotSupportedError
         screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
         });
+      } else {
+        try {
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { cursor: "always" } as any,
+            audio: true,
+          });
+        } catch (audioErr: any) {
+          if (audioErr?.name === "NotAllowedError") {
+            return;
+          }
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+          });
+        }
       }
 
       const screenTrack = screenStream.getVideoTracks()[0];
@@ -1478,7 +1593,7 @@ export const useRoom = (
       });
 
       // Save muted state and un-mute video so screen is immediately visible
-      wasVideoMutedBeforeScreenShareRef.current = isVideoMuted;
+      wasVideoMutedBeforeScreenShareRef.current = isVideoMutedRef.current;
       setIsVideoMuted(false);
 
       // Broadcast presenting state to all peers in the room
@@ -1488,11 +1603,34 @@ export const useRoom = (
         isAudioMuted: isAudioMutedRef.current,
       });
 
+      // Send the shared screen's sound too (e.g. a video being presented), mixed with the mic.
+      const screenAudioTracks = screenStream.getAudioTracks();
+      if (screenAudioTracks.length > 0) {
+        try {
+          const context = new AudioContext();
+          const destination = context.createMediaStreamDestination();
+          context.createMediaStreamSource(new MediaStream(screenAudioTracks)).connect(destination);
+          const micTrack = localStreamRef.current.getAudioTracks()[0];
+          const micSource = micTrack ? context.createMediaStreamSource(new MediaStream([micTrack])) : null;
+          micSource?.connect(destination);
+          const mixedTrack = destination.stream.getAudioTracks()[0];
+          screenAudioMixRef.current = { context, destination, micSource, screenAudioTracks };
+          Object.values(peerConnectionsRef.current).forEach((pc) => {
+            const sender = pc.getSenders().find((s) => s.track?.kind === "audio");
+            void sender?.replaceTrack(mixedTrack);
+          });
+        } catch (mixErr) {
+          console.warn("Could not share screen audio:", mixErr);
+          screenAudioTracks.forEach((t) => t.stop());
+        }
+      }
+
       // Revert automatically if the user stops sharing via the browser's own UI
       screenTrack.onended = () => {
         stopScreenShare();
       };
 
+      isScreenSharingRef.current = true;
       setIsScreenSharing(true);
     } catch (err: any) {
       if (err?.name !== "NotAllowedError") {
@@ -1502,7 +1640,9 @@ export const useRoom = (
   };
 
   const stopScreenShare = () => {
-    if (!localStreamRef.current || !isScreenSharing) return;
+    // Uses the ref: this also runs from screenTrack.onended, whose closure has stale state.
+    if (!localStreamRef.current || !isScreenSharingRef.current) return;
+    isScreenSharingRef.current = false;
 
     const currentVideoTracks = localStreamRef.current.getVideoTracks();
     currentVideoTracks.forEach((t) => {
@@ -1511,6 +1651,8 @@ export const useRoom = (
         localStreamRef.current?.removeTrack(t);
       }
     });
+
+    teardownScreenAudioMix(true);
 
     const cameraTrack = cameraTrackRef.current;
     if (cameraTrack) {
@@ -1559,7 +1701,6 @@ export const useRoom = (
   // Emoji Reactions Broadcast
   const sendReaction = (emoji: string) => {
     if (!emoji || !socketRef.current) return;
-    playReactionPop();
     const suffix = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID().slice(0, 8)
       : Date.now().toString(36);
@@ -1595,6 +1736,11 @@ export const useRoom = (
     socketRef.current.emit("host-kick-peer", { targetSocketId });
   };
 
+  const hostEndMeeting = () => {
+    if (!isHost || !socketRef.current) return;
+    socketRef.current.emit("host-end-meeting");
+  };
+
   // Sends a chat message to everyone else in the room
   const sendMessage = (message: string) => {
     if (!message.trim() || !socketRef.current) return;
@@ -1620,7 +1766,7 @@ export const useRoom = (
         }
         socketRef.current?.emit("media-status-change", {
           isAudioMuted: nextMuted,
-          isVideoMuted: isVideoMuted,
+          isVideoMuted: isVideoMutedRef.current,
         });
       }
     }
@@ -1651,10 +1797,15 @@ export const useRoom = (
       if (localStreamRef.current) {
         const videoTrack = localStreamRef.current.getVideoTracks()[0];
         if (videoTrack) {
-          videoTrack.enabled = !nextMode;
-          setIsVideoMuted(nextMode);
+          // Entering: remember whether the camera was already off. Leaving: restore that, never force it on.
+          if (nextMode) {
+            wasVideoMutedBeforeLowBandwidthRef.current = isVideoMutedRef.current;
+          }
+          const nextVideoMuted = nextMode ? true : wasVideoMutedBeforeLowBandwidthRef.current;
+          videoTrack.enabled = !nextVideoMuted;
+          setIsVideoMuted(nextVideoMuted);
           socketRef.current?.emit("media-status-change", {
-            isVideoMuted: nextMode,
+            isVideoMuted: nextVideoMuted,
             isAudioMuted: isAudioMutedRef.current,
           });
         }
@@ -1758,6 +1909,7 @@ export const useRoom = (
     hostMutePeer,
     hostMuteAll,
     hostKickPeer,
+    hostEndMeeting,
     // Real-Time Polls & Notes
     polls,
     createPoll,

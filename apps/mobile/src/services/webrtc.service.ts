@@ -1,5 +1,6 @@
 import React from "react";
 import { NativeModules, View, Platform } from "react-native";
+import { getStoredServerUrl } from "../config/api";
 import type {
   RTCPeerConnection as IRTCPeerConnection,
   RTCIceCandidate as IRTCIceCandidate,
@@ -136,10 +137,6 @@ if (isNativeWebRTC) {
   };
 }
 
-// Metered.ca TURN Relay Credentials
-const METERED_DOMAIN = "callingbalouini.metered.live";
-const METERED_API_KEY = "e00eb332c25503c6108f99e8c6149198c54f";
-
 export const FALLBACK_ICE_SERVERS = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
@@ -147,21 +144,21 @@ export const FALLBACK_ICE_SERVERS = [
 ];
 
 /**
- * Fetches short-lived TURN credentials from Metered.ca for reliable cross-network P2P connections.
+ * Fetches STUN/TURN servers from our own API. The Metered TURN API key used to be hard-coded
+ * here (extractable from the APK); it now lives only on the server.
  */
 export const fetchIceServers = async (): Promise<any[]> => {
   try {
+    const apiBase = await getStoredServerUrl();
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(
-      `https://${METERED_DOMAIN}/api/v1/turn/credentials?apiKey=${METERED_API_KEY}`,
-      { signal: controller.signal }
-    );
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(`${apiBase}/rooms/ice-servers`, { signal: controller.signal });
     clearTimeout(timeoutId);
-    if (!res.ok) throw new Error(`Metered request returned status: ${res.status}`);
-    const turnServers = await res.json();
-    if (Array.isArray(turnServers) && turnServers.length > 0) {
-      return [...FALLBACK_ICE_SERVERS, ...turnServers];
+    if (!res.ok) throw new Error(`ICE server request returned status: ${res.status}`);
+    const body = await res.json();
+    const servers = body?.data?.iceServers;
+    if (Array.isArray(servers) && servers.length > 0) {
+      return servers;
     }
     return FALLBACK_ICE_SERVERS;
   } catch (err) {

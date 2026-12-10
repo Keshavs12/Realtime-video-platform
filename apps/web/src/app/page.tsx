@@ -23,6 +23,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import styles from "../styles/landing.module.scss";
+import { extractRoomCode } from "@/utils/roomCode";
 
 export default function Home() {
   const router = useRouter();
@@ -30,8 +31,9 @@ export default function Home() {
 
   const handleQuickJoin = (e: React.SyntheticEvent) => {
     e.preventDefault();
-    if (!roomId.trim()) return;
-    router.push(`/dashboard/room/${roomId.trim()}`);
+    const code = extractRoomCode(roomId);
+    if (!code) return;
+    router.push(`/dashboard/room/${encodeURIComponent(code)}`);
   };
 
   return (

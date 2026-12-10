@@ -105,6 +105,9 @@ export const checkRoomExists = async (code: string) => {
 
 const minutesBetween = (start: Date, end: Date) => (end.getTime() - start.getTime()) / 60000;
 
+// Rows still open after this long are leftovers from a crash, not live calls.
+const STALE_SESSION_MS = 12 * 60 * 60 * 1000;
+
 export const getRoomHistory = async (userId: string) => {
     const participations = await prisma.roomParticipant.findMany({
         where: { userId },
@@ -113,25 +116,39 @@ export const getRoomHistory = async (userId: string) => {
     });
 
     const now = new Date();
+    const roomIds = Array.from(new Set(participations.map((p) => p.roomId)));
 
-    return Promise.all(
-        participations.map(async (p) => {
-            const otherParticipants = await prisma.roomParticipant.findMany({
-                where: { roomId: p.roomId, userId: { not: userId } },
-                select: { userId: true },
-                distinct: ["userId"],
-            });
-
-            return {
-                roomCode: p.room.code,
-                joinedAt: p.joinedAt,
-                leftAt: p.leftAt,
-                durationMinutes: Math.round(minutesBetween(p.joinedAt, p.leftAt ?? now)),
-                isHost: p.room.hostId === userId,
-                otherParticipantsCount: otherParticipants.length,
-            };
+    // Fetch other participant counts in a single batch query (BUG-008 resolution: eliminates N+1 queries)
+    const otherParticipants = roomIds.length > 0
+        ? await prisma.roomParticipant.findMany({
+            where: { roomId: { in: roomIds }, userId: { not: userId } },
+            select: { roomId: true, userId: true },
+            distinct: ["roomId", "userId"],
         })
-    );
+        : [];
+
+    const otherCountsByRoom = new Map<string, number>();
+    for (const op of otherParticipants) {
+        otherCountsByRoom.set(op.roomId, (otherCountsByRoom.get(op.roomId) || 0) + 1);
+    }
+
+    return participations.map((p) => {
+        const rawMinutes = minutesBetween(p.joinedAt, p.leftAt ?? now);
+        // Real duration (a 10-second call is 0 min, not 1). Capped at 12 hours for rows
+        // left open by an abrupt server stop (BUG-007).
+        const durationMinutes = Math.min(Math.max(0, Math.round(rawMinutes)), 720);
+        const durationSeconds = Math.min(Math.max(0, Math.round(rawMinutes * 60)), 720 * 60);
+
+        return {
+            roomCode: p.room.code,
+            joinedAt: p.joinedAt,
+            leftAt: p.leftAt,
+            durationMinutes,
+            durationSeconds,
+            isHost: p.room.hostId === userId,
+            otherParticipantsCount: otherCountsByRoom.get(p.roomId) || 0,
+        };
+    });
 };
 
 export const getDashboardStats = async (userId: string) => {
@@ -144,7 +161,8 @@ export const getDashboardStats = async (userId: string) => {
             select: { joinedAt: true, leftAt: true },
         }),
         prisma.roomParticipant.findMany({
-            where: { userId, leftAt: null },
+            // Ignore rows orphaned by a crash: they would otherwise count as "active" forever.
+            where: { userId, leftAt: null, joinedAt: { gte: new Date(now.getTime() - STALE_SESSION_MS) } },
             select: { roomId: true },
             distinct: ["roomId"],
         }),
@@ -156,7 +174,12 @@ export const getDashboardStats = async (userId: string) => {
     ]);
 
     const callMinutes = Math.round(
-        myParticipations.reduce((sum, p) => sum + minutesBetween(p.joinedAt, p.leftAt ?? now), 0)
+        myParticipations.reduce((sum, p) => {
+            const raw = minutesBetween(p.joinedAt, p.leftAt ?? now);
+            // Cap orphaned sessions to 720 minutes to prevent stats corruption (BUG-007)
+            const safe = Math.min(Math.max(0, raw), 720);
+            return sum + safe;
+        }, 0)
     );
 
     return {
@@ -198,7 +221,7 @@ export const summarizeMeeting = async (input: SummarizeMeetingInput): Promise<Me
 
     if (geminiApiKey && (transcript.length > 0 || messages.length > 0)) {
         try {
-            const prompt = `You are an expert AI meeting executive assistant. Analyze this meeting transcript and in-call chat log from meeting "${input.roomId}" (Duration: ${Math.round(duration / 60)} minutes).
+            const prompt = `You are an expert AI meeting executive assistant. Analyze this meeting transcript and in-call chat log from meeting "${input.roomId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)}" (Duration: ${Math.round(duration / 60)} minutes).
 Provide a structured executive briefing in strict JSON format:
 {
   "executiveSummary": "A concise 2-3 sentence executive summary of the meeting goals, discussions, and outcomes.",
@@ -217,14 +240,18 @@ ${fullChatText || "No chat messages recorded."}
 
 Return ONLY valid JSON.`;
 
+            // gemini-1.5-* models were retired by Google; model is configurable via GEMINI_MODEL.
+            const model = (process.env.GEMINI_MODEL || "gemini-2.5-flash").replace(/[^a-zA-Z0-9._-]/g, "");
             const res = await fetch(
-                `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiApiKey}`,
+                `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
                 {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    // Key in a header, not the URL, so it never shows up in logged URLs/errors.
+                    headers: { "Content-Type": "application/json", "x-goog-api-key": geminiApiKey },
                     body: JSON.stringify({
                         contents: [{ parts: [{ text: prompt }] }],
                     }),
+                    signal: AbortSignal.timeout(20_000),
                 }
             );
 

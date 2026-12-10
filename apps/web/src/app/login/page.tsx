@@ -31,10 +31,16 @@ function LoginForm() {
 
     try {
       const response = await login(formData);
-      const { user, accessToken, refreshToken } = response.data.data;
-      loginUser(user, accessToken, refreshToken);
+      const { user, accessToken } = response.data.data;
+      loginUser(user, accessToken);
 
-      const targetUrl = redirectParam && redirectParam.startsWith("/") ? redirectParam : "/dashboard";
+      // Only same-site paths: "//evil.com" and "/\\evil.com" are protocol-relative URLs to other sites.
+      const isSafeRedirect =
+        !!redirectParam &&
+        redirectParam.startsWith("/") &&
+        !redirectParam.startsWith("//") &&
+        !redirectParam.startsWith("/\\");
+      const targetUrl = isSafeRedirect && redirectParam ? redirectParam : "/dashboard";
       router.push(targetUrl);
     } catch (err: any) {
       setError(err.response?.data?.message || "Invalid email or password. Please try again.");

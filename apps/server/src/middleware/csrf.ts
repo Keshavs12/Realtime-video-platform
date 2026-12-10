@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { AppError } from "../utils/AppError";
-import { allowedOrigins } from "../config/cors";
+import { isOriginAllowed } from "../config/cors";
 
 /**
  * CSRF Protection Middleware
@@ -34,22 +34,8 @@ export const csrfProtection = (req: Request, _res: Response, next: NextFunction)
     // 2. Validate Origin if provided
     if (origin) {
         try {
-            const originHost = new URL(origin).host;
-
-            const isAllowed =
-                allowedOrigins.includes(origin) ||
-                allowedOrigins.some((allowed) => {
-                    try {
-                        return new URL(allowed).host === originHost;
-                    } catch {
-                        return false;
-                    }
-                }) ||
-                originHost.startsWith("localhost:") ||
-                originHost === "localhost" ||
-                originHost.endsWith(".ngrok-free.app") ||
-                originHost.endsWith(".ngrok.io") ||
-                originHost.endsWith(".vercel.app");
+            new URL(origin); // throws on malformed origins
+            const isAllowed = isOriginAllowed(origin);
 
             if (!isAllowed) {
                 return next(

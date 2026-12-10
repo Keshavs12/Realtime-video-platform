@@ -3,6 +3,7 @@ import { AppError } from "../../utils/AppError";
 import { emailService } from "../../services/email.service";
 import os from "node:os";
 import crypto from "node:crypto";
+import { isExactAllowedOrigin } from "../../config/cors";
 
 export const getLanIpAddress = (): string | null => {
     try {
@@ -40,7 +41,11 @@ const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}$/;
 export const resolveAppUrl = (clientOrigin?: string): string => {
     // 1. If active clientOrigin passed from browser (window.location.origin), prioritize it
     // so the email contains the exact domain/port the host and participants are actively using
-    if (clientOrigin && !clientOrigin.includes("undefined") && !clientOrigin.includes("null")) {
+    // Only trusted origins (CORS allow-list) may become the join link in outgoing emails;
+    // otherwise any user could make the platform send invites pointing at a phishing site.
+    // A wildcard CORS entry ("*" or "*.vercel.app") must NOT make arbitrary origins trusted here:
+    // that would let anyone pick the join link again. Only exact CORS_ORIGIN entries count.
+    if (clientOrigin && /^https?:\/\//i.test(clientOrigin) && isExactAllowedOrigin(clientOrigin)) {
         return stripTrailingSlashes(clientOrigin);
     }
 
@@ -84,6 +89,10 @@ export const createScheduledMeeting = async (
     if (Number.isNaN(scheduledDate.getTime())) {
         throw new AppError("Invalid scheduled date and time.", 400);
     }
+    // Small grace window for clock skew between client and server
+    if (scheduledDate.getTime() < Date.now() - 5 * 60 * 1000) {
+        throw new AppError("Scheduled time must be in the future.", 400);
+    }
 
     // Generate clean room code
     const roomCode = `${crypto.randomBytes(4).toString("hex")}-${Date.now().toString(36).slice(-4)}`;
@@ -99,6 +108,10 @@ export const createScheduledMeeting = async (
             .filter((e) => EMAIL_REGEX.test(e));
     }
     inviteeList = Array.from(new Set(inviteeList));
+    const MAX_INVITEES = 50;
+    if (inviteeList.length > MAX_INVITEES) {
+        throw new AppError(`You can invite at most ${MAX_INVITEES} people per meeting.`, 400);
+    }
 
     // Pre-create the Room so it's recognized by signaling
     await prisma.room.create({
@@ -158,11 +171,13 @@ export const createScheduledMeeting = async (
 };
 
 export const getScheduledMeetings = async (userId: string, userEmail: string, clientOrigin?: string) => {
+    const cleanUserEmail = (userEmail || "").trim().toLowerCase();
+
     const meetings = await prisma.scheduledMeeting.findMany({
         where: {
             OR: [
                 { hostId: userId },
-                { invitees: { contains: userEmail } },
+                { invitees: { contains: cleanUserEmail } },
             ],
         },
         orderBy: {
@@ -181,15 +196,22 @@ export const getScheduledMeetings = async (userId: string, userEmail: string, cl
 
     const appUrl = resolveAppUrl(clientOrigin);
 
-    return meetings.map((m) => {
-        const inviteeList = m.invitees ? m.invitees.split(",").map((e) => e.trim()).filter(Boolean) : [];
-        return {
-            ...m,
-            inviteeList,
-            isHost: m.hostId === userId,
-            meetingUrl: `${appUrl}/dashboard/room/${m.roomCode}`,
-        };
-    });
+    // Filter strictly by exact email match to prevent substring collision vulnerabilities (BUG-011)
+    return meetings
+        .filter((m) => {
+            if (m.hostId === userId) return true;
+            const list = m.invitees ? m.invitees.split(",").map((e) => e.trim().toLowerCase()) : [];
+            return list.includes(cleanUserEmail);
+        })
+        .map((m) => {
+            const inviteeList = m.invitees ? m.invitees.split(",").map((e) => e.trim()).filter(Boolean) : [];
+            return {
+                ...m,
+                inviteeList,
+                isHost: m.hostId === userId,
+                meetingUrl: `${appUrl}/dashboard/room/${m.roomCode}`,
+            };
+        });
 };
 
 export const deleteScheduledMeeting = async (meetingId: string, userId: string) => {
@@ -208,6 +230,19 @@ export const deleteScheduledMeeting = async (meetingId: string, userId: string) 
     await prisma.scheduledMeeting.delete({
         where: { id: meetingId },
     });
+
+    // The room was pre-created for this meeting. If nobody ever used it and no other
+    // schedule points at it, remove it so the cancelled meeting's code stops working.
+    const room = await prisma.room.findUnique({
+        where: { code: meeting.roomCode },
+        include: { _count: { select: { participants: true, chatMessages: true } } },
+    });
+    if (room && room.hostId === userId && room._count.participants === 0 && room._count.chatMessages === 0) {
+        const otherSchedules = await prisma.scheduledMeeting.count({ where: { roomCode: meeting.roomCode } });
+        if (otherSchedules === 0) {
+            await prisma.room.delete({ where: { id: room.id } }).catch(() => {});
+        }
+    }
 
     return true;
 };

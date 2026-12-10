@@ -12,6 +12,20 @@ export const allowedOrigins: string[] = (
     .map((origin) => origin.trim())
     .filter(Boolean);
 
+import net from "node:net";
+
+/** True only for literal private/loopback IPv4 addresses (not hostnames such as "10.evil.com"). */
+const isPrivateIpv4 = (hostname: string): boolean => {
+    if (net.isIP(hostname) !== 4) return false;
+    const [a, b] = hostname.split(".").map(Number);
+    return (
+        a === 10 ||
+        a === 127 ||
+        (a === 192 && b === 168) ||
+        (a === 172 && b >= 16 && b <= 31)
+    );
+};
+
 /**
  * Validates whether an incoming HTTP or WebSocket origin is permitted.
  * Automatically permits:
@@ -27,30 +41,8 @@ export const isOriginAllowed = (origin?: string): boolean => {
         const originUrl = new URL(origin);
         const originHostname = originUrl.hostname;
 
-        // Auto-allow all Vercel deployment preview and production domains, localhost, and local network IPs
-        if (
-            originHostname.endsWith(".vercel.app") ||
-            originHostname === "localhost" ||
-            originHostname === "127.0.0.1" ||
-            originHostname.startsWith("192.168.") ||
-            originHostname.startsWith("172.16.") ||
-            originHostname.startsWith("172.17.") ||
-            originHostname.startsWith("172.18.") ||
-            originHostname.startsWith("172.19.") ||
-            originHostname.startsWith("172.20.") ||
-            originHostname.startsWith("172.21.") ||
-            originHostname.startsWith("172.22.") ||
-            originHostname.startsWith("172.23.") ||
-            originHostname.startsWith("172.24.") ||
-            originHostname.startsWith("172.25.") ||
-            originHostname.startsWith("172.26.") ||
-            originHostname.startsWith("172.27.") ||
-            originHostname.startsWith("172.28.") ||
-            originHostname.startsWith("172.29.") ||
-            originHostname.startsWith("172.30.") ||
-            originHostname.startsWith("172.31.") ||
-            originHostname.startsWith("10.")
-        ) {
+        // Auto-allow localhost and local network private IP ranges for local/LAN dev
+        if (originHostname === "localhost" || isPrivateIpv4(originHostname)) {
             return true;
         }
 
@@ -74,6 +66,32 @@ export const isOriginAllowed = (origin?: string): boolean => {
     } catch {
         return false;
     }
+};
+
+/**
+ * Stricter check for places where an origin is TRUSTED, not just allowed to call the API
+ * (e.g. building join links in emails): only exact CORS_ORIGIN entries, never wildcards,
+ * and never the automatic localhost/LAN allowance in production.
+ */
+export const isExactAllowedOrigin = (origin: string): boolean => {
+    let normalized: string;
+    try {
+        normalized = new URL(origin).origin;
+    } catch {
+        return false;
+    }
+    if (process.env.NODE_ENV !== "production") {
+        const host = new URL(normalized).hostname;
+        if (host === "localhost" || isPrivateIpv4(host)) return true;
+    }
+    return allowedOrigins.some((allowed) => {
+        if (allowed.includes("*")) return false;
+        try {
+            return new URL(allowed).origin === normalized;
+        } catch {
+            return false;
+        }
+    });
 };
 
 /**

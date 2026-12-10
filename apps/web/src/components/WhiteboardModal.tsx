@@ -4,6 +4,9 @@ import React, { useEffect, useRef, useState, useCallback } from "react";
 import { Socket } from "socket.io-client";
 import styles from "@/styles/whiteboard.module.scss";
 
+// Shared board shape with the mobile whiteboard (apps/mobile/src/components/WhiteboardModal.tsx).
+const BOARD_ASPECT = 16 / 9;
+
 export type WhiteboardTool = "pen" | "highlighter" | "eraser" | "line" | "rect" | "circle";
 
 export interface WhiteboardPoint {
@@ -292,13 +295,27 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
     const previewCanvas = previewCanvasRef.current;
     if (!container || !mainCanvas || !previewCanvas) return;
 
-    const rect = container.getBoundingClientRect();
+    // Fixed 16:9 board, letterboxed inside the available area. Every client (web and mobile)
+    // uses the same board shape, so normalized coordinates never stretch circles/rectangles.
+    const avail = container.getBoundingClientRect();
+    if (avail.width === 0 || avail.height === 0) return;
+    let boardWidth = avail.width;
+    let boardHeight = boardWidth / BOARD_ASPECT;
+    if (boardHeight > avail.height) {
+      boardHeight = avail.height;
+      boardWidth = boardHeight * BOARD_ASPECT;
+    }
+    const rect = { width: boardWidth, height: boardHeight };
+    const offsetLeft = `${(avail.width - boardWidth) / 2}px`;
+    const offsetTop = `${(avail.height - boardHeight) / 2}px`;
     const dpr = window.devicePixelRatio || 1;
 
     mainCanvas.width = rect.width * dpr;
     mainCanvas.height = rect.height * dpr;
     mainCanvas.style.width = `${rect.width}px`;
     mainCanvas.style.height = `${rect.height}px`;
+    mainCanvas.style.left = offsetLeft;
+    mainCanvas.style.top = offsetTop;
 
     const mainCtx = mainCanvas.getContext("2d");
     if (mainCtx) {
@@ -309,6 +326,8 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
     previewCanvas.height = rect.height * dpr;
     previewCanvas.style.width = `${rect.width}px`;
     previewCanvas.style.height = `${rect.height}px`;
+    previewCanvas.style.left = offsetLeft;
+    previewCanvas.style.top = offsetTop;
 
     const prevCtx = previewCanvas.getContext("2d");
     if (prevCtx) {
@@ -355,7 +374,8 @@ export const WhiteboardModal: React.FC<WhiteboardModalProps> = ({
       const rect = canvas.getBoundingClientRect();
       const width = rect.width;
       const height = rect.height;
-      const scaledSize = Math.max(1, step.size * (width / 1200));
+      // Same formula as local strokes and redraws, so remote live strokes match their final width.
+      const scaledSize = Math.max(1.5, step.size * Math.max(0.65, width / 1200));
 
       ctx.save();
       if (step.tool === "eraser") {

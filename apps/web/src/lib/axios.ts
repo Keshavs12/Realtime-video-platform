@@ -9,6 +9,8 @@ const api = axios.create({
   headers: {
     "Content-Type": "application/json",
     "X-Requested-With": "XMLHttpRequest",
+    // Refresh token only as an httpOnly cookie: the server leaves it out of JSON bodies.
+    "X-Auth-Mode": "cookie",
     // Bypasses ngrok's free-tier HTML "visit this site" interstitial so API
     // responses come back as JSON instead of an HTML page. Harmless when not
     // running behind ngrok.
@@ -104,8 +106,10 @@ api.interceptors.response.use(
       try {
         const data = await refreshAccessToken();
 
-        const newAccessToken = data.data.accessToken;
-
+        const newAccessToken = data?.data?.accessToken;
+        if (!newAccessToken) {
+          throw new Error("Refresh response did not include an access token");
+        }
         localStorage.setItem("accessToken", newAccessToken);
 
         processQueue(null, newAccessToken);

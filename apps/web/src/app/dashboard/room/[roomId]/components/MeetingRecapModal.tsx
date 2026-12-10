@@ -55,10 +55,19 @@ export function MeetingRecapModal({
   const handleGenerateAi = async () => {
     setIsGeneratingAi(true);
     try {
+      // Keep within the server's payload caps (500 caption lines, 300 chat messages).
       const data = await summarizeMeeting({
         roomId,
-        transcriptHistory,
-        messages,
+        transcriptHistory: transcriptHistory.slice(-500).map((t) => ({
+          ...t,
+          speaker: (t.speaker || "Speaker").slice(0, 100),
+          text: t.text.slice(0, 2000),
+        })),
+        messages: messages.slice(-300).map((m) => ({
+          ...m,
+          name: m.name?.slice(0, 100),
+          message: m.message.slice(0, 1000),
+        })),
         durationSeconds,
       });
       setAiSummary(data);

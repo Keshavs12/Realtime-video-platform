@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import { View, ActivityIndicator, StyleSheet, StatusBar, Linking } from "react-native";
+import React, { useState, useEffect, useRef } from "react";
+import { View, ActivityIndicator, StyleSheet, StatusBar, Linking, Alert } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { AuthProvider, useAuth } from "./src/context/AuthContext";
 import { LoginScreen } from "./src/screens/LoginScreen";
@@ -25,22 +25,33 @@ const MainNavigator = () => {
     isVideoMuted: false,
   });
 
-  // Handle incoming deep links (cold start and runtime)
+  // Read by the link handler (registered once) to avoid yanking the user out of a live call.
+  const currentScreenRef = useRef(currentScreen);
+  currentScreenRef.current = currentScreen;
+
+  // Handle incoming deep links (cold start and runtime). Registered ONCE: re-running on
+  // login/logout used to re-process the cold-start link and reopen that lobby every time.
   useEffect(() => {
+    const openLobby = (code: string) => {
+      setActiveRoomCode(code);
+      setCurrentScreen("lobby");
+    };
+
     const processUrl = (incomingUrl: string | null) => {
       const code = extractRoomCodeFromUrl(incomingUrl);
-      if (code) {
-        if (user) {
-          setActiveRoomCode(code);
-          setCurrentScreen("lobby");
-        } else {
-          setPendingRoomCode(code);
-        }
+      if (!code) return;
+      if (currentScreenRef.current === "room") {
+        Alert.alert("Leave current call?", `Open meeting ${code}? You will leave the call you're in.`, [
+          { text: "Stay", style: "cancel" },
+          { text: "Leave & Open", style: "destructive", onPress: () => openLobby(code) },
+        ]);
+        return;
       }
+      openLobby(code);
     };
 
     // Cold start (app opened by tapping a link when app was closed)
-    Linking.getInitialURL().then(processUrl);
+    Linking.getInitialURL().then(processUrl).catch(() => {});
 
     // Runtime listener (app in foreground or background)
     const sub = Linking.addEventListener("url", (event) => {
@@ -50,7 +61,7 @@ const MainNavigator = () => {
     return () => {
       sub.remove();
     };
-  }, [user]);
+  }, []);
 
   // When user completes login/signup and there is a pending room from deep link
   useEffect(() => {
@@ -69,7 +80,7 @@ const MainNavigator = () => {
     );
   }
 
-  // Active in a video room
+  // Active in a video room (authenticated or guest)
   if (activeRoomCode && currentScreen === "room") {
     return (
       <RoomScreen
@@ -78,7 +89,24 @@ const MainNavigator = () => {
         initialVideoMuted={initialMuteConfig.isVideoMuted}
         onLeaveRoom={() => {
           setActiveRoomCode(null);
-          setCurrentScreen("dashboard");
+          setCurrentScreen(user ? "dashboard" : "login");
+        }}
+      />
+    );
+  }
+
+  // Active in a lobby (authenticated or guest)
+  if (activeRoomCode && currentScreen === "lobby") {
+    return (
+      <LobbyScreen
+        roomCode={activeRoomCode}
+        onJoin={({ isAudioMuted, isVideoMuted }) => {
+          setInitialMuteConfig({ isAudioMuted, isVideoMuted });
+          setCurrentScreen("room");
+        }}
+        onCancel={() => {
+          setActiveRoomCode(null);
+          setCurrentScreen(user ? "dashboard" : "login");
         }}
       />
     );
@@ -105,6 +133,11 @@ const MainNavigator = () => {
         <LoginScreen
           onNavigateToSignup={() => setCurrentScreen("signup")}
           onNavigateToSettings={() => setCurrentScreen("settings")}
+          pendingRoomCode={pendingRoomCode}
+          onJoinAsGuest={(code) => {
+            setActiveRoomCode(code);
+            setCurrentScreen("lobby");
+          }}
         />
       </SafeAreaView>
     );

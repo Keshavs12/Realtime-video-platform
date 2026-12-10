@@ -60,7 +60,10 @@ import { csrfProtection } from "../../middleware/csrf";
 const authRouter = Router();
 
 // POST /api/v1/auth/signup (Direct signup fallback)
-authRouter.post("/signup", authRateLimiter, validate(signupSchema), signup);
+// Disabled in production: it skips email verification, so anyone could register any address.
+if (process.env.NODE_ENV !== "production") {
+    authRouter.post("/signup", authRateLimiter, validate(signupSchema), signup);
+}
 
 // OTP-Based Registration Flow
 authRouter.post("/send-otp", authRateLimiter, validate(sendOtpSchema), initiateSignupOtp);
@@ -70,7 +73,8 @@ authRouter.post("/verify-otp", authRateLimiter, validate(verifyOtpSchema), verif
 // login /api/v1/auth/login
 authRouter.post("/login", authRateLimiter, validate(loginSchema), login);
 authRouter.post("/refresh", csrfProtection, refreshToken);
-authRouter.post("/logout", csrfProtection, authenticate, logout);
+// No `authenticate`: logout must work after the access token has expired (it uses the refresh token).
+authRouter.post("/logout", csrfProtection, logout);
 
 authRouter.get("/me", authenticate, getMe);
 authRouter.patch("/me", authenticate, validate(updateProfileSchema), updateProfile);

@@ -12,7 +12,7 @@ model User {
   name      String
   email     String   @unique
   password  String
-  refreshToken String?
+  refreshToken String? // legacy single-slot token; superseded by Session, kept for migration
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -20,6 +20,26 @@ model User {
   scheduledMeetings ScheduledMeeting[] @relation("HostedSchedules")
   participations RoomParticipant[] @relation("RoomParticipations")
   chatMessages   ChatMessage[]
+  sessions       Session[]
+}
+
+// One row per signed-in device/browser. The refresh token's `sid` claim points here, so
+// devices no longer log each other out, and a replayed old token revokes only its session.
+model Session {
+  id                String    @id
+  userId            String
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokenHash  String
+  previousTokenHash String?
+  rotatedAt         DateTime  @default(now())
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  userAgent         String?
+  createdAt         DateTime  @default(now())
+  lastUsedAt        DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 model Room {

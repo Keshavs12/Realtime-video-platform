@@ -7,12 +7,15 @@ interface UseMeetingRecorderProps {
   roomCode: string;
   localStream: MediaStream | null;
   onRecordingComplete?: (recording: SavedRecording) => void;
+  /** Signed-in user's id; recordings are only listed for their owner. */
+  ownerId?: string;
 }
 
 export function useMeetingRecorder({
   roomCode,
   localStream,
   onRecordingComplete,
+  ownerId,
 }: UseMeetingRecorderProps) {
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -86,7 +89,9 @@ export function useMeetingRecorder({
           displaySource.connect(destination);
         }
 
-        if (localAudioTracks.length > 0 && localAudioTracks[0].enabled) {
+        // Mix the mic in even if it is muted right now: a disabled track records silence and
+        // starts recording sound as soon as the user unmutes.
+        if (localAudioTracks.length > 0) {
           const micAudioStream = new MediaStream([localAudioTracks[0]]);
           const micSource = audioCtx.createMediaStreamSource(micAudioStream);
           micSource.connect(destination);
@@ -154,6 +159,7 @@ export function useMeetingRecorder({
               durationSeconds: totalDuration,
               recordedAt: new Date().toISOString(),
               sizeBytes: blob.size,
+              ownerId,
             });
 
             setLastSavedRecording(saved);
@@ -191,7 +197,7 @@ export function useMeetingRecorder({
       console.warn("User cancelled or screen capture denied for recording:", err);
       setIsRecording(false);
     }
-  }, [isRecording, localStream, roomCode, clearTimer, onRecordingComplete]);
+  }, [isRecording, localStream, roomCode, clearTimer, onRecordingComplete, ownerId]);
 
   /**
    * Stops the active recording.
