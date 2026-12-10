@@ -178,6 +178,7 @@ export default function RoomPage({ params }: Readonly<{ params: Promise<{ roomId
   } = useMeetingRecorder({
     roomCode: roomId,
     localStream,
+    ownerId: user?.id,
     onRecordingComplete: () => {
       setShowRecordModal(true);
     },
@@ -303,7 +304,9 @@ export default function RoomPage({ params }: Readonly<{ params: Promise<{ roomId
     if (messages.length === 0) return;
     const lastMsg = messages.at(-1);
 
-    if (isChatAtBottomRef.current || lastMsg?.isLocal) {
+    // Only count as "read" when the chat panel is actually visible and scrolled to the bottom.
+    const isChatVisible = isSidebarOpen && sidebarTab === "chat";
+    if ((isChatVisible && isChatAtBottomRef.current) || lastMsg?.isLocal) {
       requestAnimationFrame(() => {
         chatMessagesRef.current?.scrollTo({ top: chatMessagesRef.current.scrollHeight, behavior: "smooth" });
       });
@@ -311,6 +314,9 @@ export default function RoomPage({ params }: Readonly<{ params: Promise<{ roomId
     } else {
       setUnreadCount((prev) => prev + 1);
     }
+    // Runs per new message only. Adding isSidebarOpen/sidebarTab would re-run it on every
+    // sidebar toggle and wrongly bump the unread count; it reads their current values anyway.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages]);
 
   useEffect(() => {
@@ -471,7 +477,7 @@ export default function RoomPage({ params }: Readonly<{ params: Promise<{ roomId
         onToggleRaiseHand={toggleRaiseHand}
         onToggleReactionsPicker={() => setShowReactionsPicker((prev) => !prev)}
         onSendReaction={(emoji) => {
-          playPopChime();
+          // The sound plays once from the reactions effect when the reaction appears.
           sendReaction(emoji);
           setShowReactionsPicker(false);
         }}

@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import {
   X,
   QrCode,
@@ -21,16 +22,27 @@ interface RoomQrCodeModalProps {
 export const RoomQrCodeModal = ({ isOpen, onClose, roomCode }: RoomQrCodeModalProps) => {
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
-
-  if (!isOpen || !roomCode) return null;
+  const [qrImageUrl, setQrImageUrl] = useState<string>("");
 
   const origin = typeof window !== "undefined" ? window.location.origin : "https://supercall.app";
-  const roomUrl = `${origin}/dashboard/room/${roomCode.trim().toLowerCase()}`;
+  const roomUrl = roomCode ? `${origin}/dashboard/room/${roomCode.trim().toLowerCase()}` : "";
 
-  // High-reliability crisp QR code generator URL (200x200)
-  const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&format=svg&data=${encodeURIComponent(
-    roomUrl
-  )}`;
+  // Generated locally in the browser: the join link (which lets anyone into the room)
+  // is no longer sent to a third-party QR web service.
+  useEffect(() => {
+    if (!isOpen || !roomUrl) return;
+    let cancelled = false;
+    QRCode.toDataURL(roomUrl, { width: 200, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setQrImageUrl(url);
+      })
+      .catch((err) => console.warn("QR code generation failed:", err));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, roomUrl]);
+
+  if (!isOpen || !roomCode) return null;
 
   const handleCopyLink = async () => {
     try {
@@ -74,13 +86,17 @@ export const RoomQrCodeModal = ({ isOpen, onClose, roomCode }: RoomQrCodeModalPr
         {/* QR Code Container */}
         <div className={styles.qrContainer}>
           <div className={styles.qrWhiteBox}>
-            <img
-              src={qrImageUrl}
-              alt={`QR Code for room ${roomCode}`}
-              width={180}
-              height={180}
-              className={styles.qrImage}
-            />
+            {qrImageUrl ? (
+              <img
+                src={qrImageUrl}
+                alt={`QR Code for room ${roomCode}`}
+                width={180}
+                height={180}
+                className={styles.qrImage}
+              />
+            ) : (
+              <div style={{ width: 180, height: 180 }} aria-label="Generating QR code" />
+            )}
           </div>
           <div className={styles.scanInstruction}>
             <Smartphone size={14} />

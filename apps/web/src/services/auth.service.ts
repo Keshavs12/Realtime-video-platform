@@ -32,9 +32,9 @@ export const logout = async () => {
   return response.data;
 }
 
+// Cookie-only: the httpOnly refresh cookie is sent automatically (withCredentials).
 export const refreshToken = async () => {
-  const refreshToken = localStorage.getItem("refreshToken");
-  const response = await api.post("/auth/refresh", { refreshToken });
+  const response = await api.post("/auth/refresh", {});
   return response.data;
 }
 

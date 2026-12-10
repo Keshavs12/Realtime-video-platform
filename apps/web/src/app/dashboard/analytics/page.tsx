@@ -80,30 +80,30 @@ export default function AnalyticsPage() {
         const now = Date.now();
         const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
         const fourteenDaysAgo = now - 14 * 24 * 60 * 60 * 1000;
-
-        let thisWeekCalls = 0;
-        let prevWeekCalls = 0;
         let thisWeekMinutes = 0;
         let prevWeekMinutes = 0;
         let thisWeekParticipants = 0;
         let prevWeekParticipants = 0;
+        // "Rooms hosted" trend counts distinct rooms the user hosted, not every join.
+        const thisWeekHostedRooms = new Set<string>();
+        const prevWeekHostedRooms = new Set<string>();
 
         for (const entry of historyData) {
           const time = new Date(entry.joinedAt).getTime();
           const attendees = entry.otherParticipantsCount ? entry.otherParticipantsCount + 1 : 1;
           if (time >= sevenDaysAgo) {
-            thisWeekCalls += 1;
+            if (entry.isHost) thisWeekHostedRooms.add(entry.roomCode);
             thisWeekMinutes += entry.durationMinutes || 0;
             thisWeekParticipants += attendees;
           } else if (time >= fourteenDaysAgo) {
-            prevWeekCalls += 1;
+            if (entry.isHost) prevWeekHostedRooms.add(entry.roomCode);
             prevWeekMinutes += entry.durationMinutes || 0;
             prevWeekParticipants += attendees;
           }
         }
 
         setTrends({
-          rooms: calculateTrend(thisWeekCalls, prevWeekCalls),
+          rooms: calculateTrend(thisWeekHostedRooms.size, prevWeekHostedRooms.size),
           minutes: calculateTrend(thisWeekMinutes, prevWeekMinutes),
           participants: calculateTrend(thisWeekParticipants, prevWeekParticipants),
         });

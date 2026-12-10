@@ -19,6 +19,7 @@ import {
 import dashboardStyles from "@/styles/dashboard.module.scss";
 import styles from "@/styles/videos.module.scss";
 import * as roomService from "@/services/room.service";
+import { useAuth } from "@/context/AuthContext";
 import type { RoomHistoryEntry } from "@/services/room.service";
 import {
   getAllRecordings,
@@ -157,9 +158,10 @@ export default function MyVideosPage() {
   const [history, setHistory] = useState<RoomHistoryEntry[] | null>(null);
   const [activePlayerRec, setActivePlayerRec] = useState<SavedRecording | null>(null);
   const [playerVideoUrl, setPlayerVideoUrl] = useState<string | null>(null);
+  const { user } = useAuth();
 
   useEffect(() => {
-    getAllRecordings()
+    getAllRecordings(user?.id)
       .then(setRecordings)
       .catch((err) => {
         console.error("Failed to load recordings from IndexedDB:", err);
@@ -173,7 +175,7 @@ export default function MyVideosPage() {
         console.error("Failed to fetch room history:", err);
         setHistory([]);
       });
-  }, []);
+  }, [user?.id]);
 
   // Update URL for modal player
   useEffect(() => {

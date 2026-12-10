@@ -22,7 +22,7 @@ interface AuthContextType {
   accessToken: string | null;
   loading: boolean;
 
-  login: (user: User, token: string, refreshToken?: string) => void;
+  login: (user: User, token: string) => void;
   logout: () => void;
   updateUser: (user: User) => void;
 }
@@ -60,21 +60,25 @@ const initializeAuth = async () => {
   } catch (error) {
     console.error(error);
 
-    localStorage.removeItem("accessToken");
-    localStorage.removeItem("refreshToken");
-
+    // Only a real auth rejection ends the session. Network errors / server cold starts
+    // must not log out a user whose tokens are still valid.
+    const status = (error as { response?: { status?: number } })?.response?.status;
+    if (status === 401 || status === 403) {
+      localStorage.removeItem("accessToken");
+      localStorage.removeItem("refreshToken");
+      setAccessToken(null);
+    }
     setUser(null);
-    setAccessToken(null);
   } finally {
     setLoading(false);
   }
 };
 
-  const memoizedLogin = useCallback((newUser: User, token: string, refreshToken?: string) => {
+  // The refresh token is never stored in JS-readable storage: it lives only in the httpOnly
+  // cookie set by the server.
+  const memoizedLogin = useCallback((newUser: User, token: string) => {
     localStorage.setItem("accessToken", token);
-    if (refreshToken) {
-      localStorage.setItem("refreshToken", refreshToken);
-    }
+    localStorage.removeItem("refreshToken");
     setUser(newUser);
     setAccessToken(token);
   }, []);

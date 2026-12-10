@@ -345,6 +345,9 @@
   touch-action: none;
   display: block;
   pointer-events: none;
+  /* Marks the fixed 16:9 board area inside the letterboxed canvas viewport */
+  background-color: #0f1525;
+  outline: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .previewCanvas {

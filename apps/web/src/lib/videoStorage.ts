@@ -12,6 +12,8 @@ export interface SavedRecording {
   durationSeconds: number;
   recordedAt: string; // ISO String
   sizeBytes: number;
+  /** Id of the user who recorded it (absent on recordings saved by older versions). */
+  ownerId?: string;
 }
 
 const DB_NAME = "SuperCallRecordingsDB";
@@ -41,87 +43,88 @@ function openDB(): Promise<IDBDatabase> {
 }
 
 /**
- * Saves a new meeting recording blob into IndexedDB.
+ * Runs one IndexedDB transaction and settles only when it COMMITS (tx.oncomplete), so an
+ * aborted write (e.g. storage quota exceeded) is reported as a failure instead of a success.
+ * The connection is always closed afterwards.
  */
-export async function saveRecording(
-  data: Omit<SavedRecording, "id">
-): Promise<SavedRecording> {
+async function runTransaction<T>(
+  mode: IDBTransactionMode,
+  work: (store: IDBObjectStore) => IDBRequest | void,
+  pick: (request: IDBRequest | void) => T
+): Promise<T> {
   const db = await openDB();
-  const suffix = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID().slice(0, 8)
-    : Date.now().toString(36);
-  const id = `rec_${Date.now()}_${suffix}`;
-  const item: SavedRecording = {
-    ...data,
-    id,
-  };
-
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.add(item);
-
-    request.onsuccess = () => resolve(item);
-    request.onerror = () => reject(request.error || new Error("Failed to save recording in IndexedDB"));
+  return new Promise<T>((resolve, reject) => {
+    let request: IDBRequest | void;
+    try {
+      const tx = db.transaction(STORE_NAME, mode);
+      request = work(tx.objectStore(STORE_NAME));
+      tx.oncomplete = () => {
+        db.close();
+        resolve(pick(request));
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction failed"));
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error("IndexedDB transaction was aborted (storage may be full)"));
+      };
+    } catch (err) {
+      db.close();
+      reject(err);
+    }
   });
 }
 
 /**
- * Retrieves all saved meeting recordings ordered from newest to oldest.
+ * Saves a new meeting recording blob into IndexedDB.
+ * `ownerId` ties it to the signed-in user so another account on the same browser can't see it.
  */
-export async function getAllRecordings(): Promise<SavedRecording[]> {
-  const db = await openDB();
+export async function saveRecording(
+  data: Omit<SavedRecording, "id">
+): Promise<SavedRecording> {
+  const suffix = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID().slice(0, 8)
+    : Date.now().toString(36);
+  const item: SavedRecording = {
+    ...data,
+    id: `rec_${Date.now()}_${suffix}`,
+  };
+  return runTransaction("readwrite", (store) => store.add(item), () => item);
+}
 
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.getAll();
-
-    request.onsuccess = () => {
-      const items: SavedRecording[] = request.result || [];
-      // Sort newest first
-      items.sort(
-        (a, b) =>
-          new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime()
-      );
-      resolve(items);
-    };
-    request.onerror = () => reject(request.error || new Error("Failed to get recordings from IndexedDB"));
-  });
+/**
+ * Retrieves this user's saved recordings, newest first. Recordings saved before ownership
+ * was tracked (no ownerId) are still shown so existing data isn't lost.
+ */
+export async function getAllRecordings(ownerId?: string): Promise<SavedRecording[]> {
+  const items = await runTransaction(
+    "readonly",
+    (store) => store.getAll(),
+    (request) => ((request as IDBRequest<SavedRecording[]>)?.result || []) as SavedRecording[]
+  );
+  return items
+    .filter((item) => !item.ownerId || item.ownerId === ownerId)
+    .sort((a, b) => new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime());
 }
 
 /**
  * Retrieves a single recording by its ID.
  */
-export async function getRecordingById(
-  id: string
-): Promise<SavedRecording | null> {
-  const db = await openDB();
-
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readonly");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.get(id);
-
-    request.onsuccess = () => resolve(request.result || null);
-    request.onerror = () => reject(request.error || new Error("Failed to get recording by id from IndexedDB"));
-  });
+export async function getRecordingById(id: string): Promise<SavedRecording | null> {
+  return runTransaction(
+    "readonly",
+    (store) => store.get(id),
+    (request) => ((request as IDBRequest<SavedRecording | undefined>)?.result ?? null) as SavedRecording | null
+  );
 }
 
 /**
  * Deletes a recorded meeting from IndexedDB.
  */
 export async function deleteRecording(id: string): Promise<void> {
-  const db = await openDB();
-
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_NAME, "readwrite");
-    const store = tx.objectStore(STORE_NAME);
-    const request = store.delete(id);
-
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error || new Error("Failed to delete recording from IndexedDB"));
-  });
+  await runTransaction("readwrite", (store) => store.delete(id), () => undefined);
 }
 
 /**
