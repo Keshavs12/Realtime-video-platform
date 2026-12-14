@@ -1,5 +1,8 @@
 .container {
   min-height: 100dvh;
+  // Landscape iPhone: keep content out from under the notch; top/bottom insets are on .main.
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
   display: flex;
   background-color: var(--background, #080c14);
   color: var(--foreground, #f8fafc);
@@ -62,17 +65,19 @@
 .main {
   flex: 1;
   min-width: 0;
-  padding: 2.25rem 3rem;
+  // Vertical padding includes the iOS safe areas so the header clears the status bar /
+  // Dynamic Island and the last card clears the home indicator.
+  padding: calc(2.25rem + var(--safe-top)) 3rem calc(2.25rem + var(--safe-bottom));
   overflow-y: auto;
   position: relative;
   z-index: 1;
 
   @media (max-width: 1024px) {
-    padding: 1.75rem 2rem;
+    padding: calc(1.75rem + var(--safe-top)) 2rem calc(1.75rem + var(--safe-bottom));
   }
 
   @media (max-width: 768px) {
-    padding: 1.25rem 1rem;
+    padding: calc(1.25rem + var(--safe-top)) 1rem calc(1.25rem + var(--safe-bottom));
   }
 }
 

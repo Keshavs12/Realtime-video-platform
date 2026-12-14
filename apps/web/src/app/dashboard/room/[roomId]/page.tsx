@@ -138,7 +138,9 @@ export default function RoomPage({ params }: Readonly<{ params: Promise<{ roomId
   // Collapsible sidebar & tabs (closed by default on mobile so video is front and center)
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => {
     if (typeof window !== "undefined") {
-      return window.innerWidth > 768;
+      // A phone in landscape is wider than 768px but only ~400px tall: the panel would cover
+      // half of the video there, so treat short screens like phones too.
+      return window.innerWidth > 768 && window.innerHeight > 500;
     }
     return true;
   });

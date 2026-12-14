@@ -170,14 +170,18 @@ export function MeetingRecapModal({
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
-        padding: "1.5rem",
+        // Safe-area aware padding + scrolling so the card is reachable on a landscape iPhone.
+        padding:
+          "calc(1.5rem + var(--safe-top)) calc(1.5rem + var(--safe-right)) calc(1.5rem + var(--safe-bottom)) calc(1.5rem + var(--safe-left))",
+        overflowY: "auto",
       }}
     >
       <div
         style={{
           width: "100%",
           maxWidth: "720px",
-          maxHeight: "85vh",
+          maxHeight: "85dvh",
+          margin: "auto",
           background: "rgba(11, 16, 27, 0.95)",
           border: "1px solid rgba(255, 255, 255, 0.12)",
           borderRadius: "24px",

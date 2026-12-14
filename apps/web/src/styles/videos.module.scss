@@ -399,7 +399,9 @@
   align-items: center;
   justify-content: center;
   z-index: 1000;
-  padding: 1.5rem;
+  padding: calc(1.5rem + var(--safe-top)) calc(1.5rem + var(--safe-right)) calc(1.5rem + var(--safe-bottom)) calc(1.5rem + var(--safe-left));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .modalBackdrop {
@@ -416,7 +418,7 @@
 .playerModal {
   position: relative;
   z-index: 1;
-  margin: 0;
+  margin: auto;
   color: inherit;
   background: #0f172a;
   border: 1px solid rgba(59, 130, 246, 0.35);

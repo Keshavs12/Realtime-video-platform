@@ -15,13 +15,21 @@
   position: relative;
   z-index: 50;
 
-  @media (max-width: 768px) {
+  // Off-canvas drawer on phones, including phones in landscape (short + touch): a fixed
+  // 270px column would take a third of a landscape iPhone screen.
+  @media (max-width: 768px), (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
     position: fixed;
     top: 0;
     left: 0;
     z-index: 100;
     height: 100dvh;
-    width: min(280px, 85vw);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    // Clear the status bar / Dynamic Island, the home indicator and (landscape) the notch.
+    padding-top: calc(1.75rem + var(--safe-top));
+    padding-bottom: calc(1.75rem + var(--safe-bottom));
+    padding-left: calc(1.25rem + var(--safe-left));
+    width: calc(min(280px, 85vw) + var(--safe-left));
     transform: translateX(-100%);
     transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
     box-shadow: 0 0 50px rgba(0, 0, 0, 0.7);
@@ -32,7 +40,7 @@
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 768px), (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
   .overlay {
     display: block;
     position: fixed;
@@ -107,12 +115,16 @@
   color: #94a3b8;
   cursor: pointer;
   padding: 4px;
+  // Comfortable touch target (the icon alone was 26x26).
+  min-width: 40px;
+  min-height: 40px;
+  margin: -7px -7px -7px 0;
 
   &:hover {
     color: white;
   }
 
-  @media (max-width: 768px) {
+  @media (max-width: 768px), (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
     display: flex;
     align-items: center;
     justify-content: center;

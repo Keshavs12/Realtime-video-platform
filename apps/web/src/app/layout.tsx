@@ -56,7 +56,7 @@ export default function RootLayout({
           }}
         />
       </head>
-      <body suppressHydrationWarning className="min-h-screen font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
+      <body suppressHydrationWarning className="min-h-dvh font-sans selection:bg-indigo-500/30 selection:text-indigo-200">
         <Providers>
           {children}
         </Providers>

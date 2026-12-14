@@ -1,5 +1,7 @@
 .landingPage {
   min-height: 100dvh;
+  // The page background extends under the notch / home indicator; the content does not.
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
   background-color: #080c14;
   color: #f8fafc;
   overflow-x: hidden;
