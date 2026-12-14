@@ -124,7 +124,7 @@ export function RoomHeader({
             }}
           >
             <Sparkles size={14} style={{ color: "#c084fc" }} />
-            <span>Recap</span>
+            <span className={styles.headerBtnLabel}>Recap</span>
           </button>
         )}
 
@@ -145,7 +145,7 @@ export function RoomHeader({
           title="In-call Chat"
         >
           <MessageSquare size={16} />
-          <span>Chat</span>
+          <span className={styles.headerBtnLabel}>Chat</span>
           {unreadCount > 0 && <span className={styles.unreadBadge}>{unreadCount}</span>}
         </button>
 
@@ -157,7 +157,7 @@ export function RoomHeader({
             title="Host Controls"
           >
             <Crown size={16} style={{ color: "#fbbf24" }} />
-            <span>Host</span>
+            <span className={styles.headerBtnLabel}>Host</span>
           </button>
         )}
       </div>
